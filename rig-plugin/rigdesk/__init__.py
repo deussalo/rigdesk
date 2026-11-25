@@ -22,7 +22,7 @@ from core.sdk.model import AgentId, Choice, Choices, GraphName, NodeId, PluginCo
 from core.sdk.policy import OPERATOR
 from core.sdk.routes import endpoint, NoParams, Params, Request
 from core.sdk.tools import (Answer, BranchTool, Call, gloss_of, ImageContent, SecretArg, TextContent, TOOL_LIMIT_S, ToolAnswer, ToolContent, ToolDef,
-                            ToolInput)
+                            ToolInput, UpstreamSchema)
 
 from . import adhoc, prompts
 from .desks import CALL_LIMIT_S, CONNECT_ASK_S, ID, MCP_CALL_LIMIT_S, NATIVE, REPORTED, SHELL_LIMIT_S, ConnectAsk, DeniedByPerson, Desks, DeskRefused, Grantee, InviteAsk, Held, PhoneAsk, NotLoggedIn, PcEntry, PcServer, RigdeskSettings, ShellLevel, SECRETS, failure, secret_files
@@ -595,11 +595,12 @@ async def _attachment(desks: Desks, call: Call, given: AttachmentInput) -> Answe
     return {"pc": held.pc, "id": given.id, "file": str(path), "bytes": path.stat().st_size, "mime": "image/png"}
 
 
-def _upstream(tool: str, listed: dict[str, Any]) -> tuple[str, JsonObject, bool]:
+def _upstream(tool: str, listed: dict[str, Any]) -> tuple[str, UpstreamSchema, bool]:
     """An MCP tool as its server lists it: its words, its input schema, and whether it says it only reads."""
     schema, notes = listed.get("inputSchema"), listed.get("annotations")
     read_only = isinstance(notes, dict) and cast(dict[str, Any], notes).get("readOnlyHint") is True
-    return str(listed.get("description") or tool), as_object(cast(JsonObject, schema)) if isinstance(schema, dict) else {"type": "object"}, read_only
+    raw = as_object(cast(JsonObject, schema)) if isinstance(schema, dict) else {"type": "object"}
+    return str(listed.get("description") or tool), UpstreamSchema.of(raw), read_only
 
 
 def _passed(desks: Desks, tool: str, listed: dict[str, Any]) -> ToolDef:
