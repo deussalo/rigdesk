@@ -1016,7 +1016,9 @@ class Desks:
             if link.state != "down":
                 link.down_since_ms = now_ms()
                 _LOG.warning("rigdesk_pc_down", f"RigDesk PC {link.name} is down: {why}", pc=link.name)
-            link.state, link.why = "down", why
+            link.state, link.why, link.standing = "down", why, None
+            if link.spec.lane_token_file is None:
+                link.shell = None
             self._linked(link)
             self._resync(link)
             await asyncio.sleep(RETRY_S[min(tries, len(RETRY_S) - 1)])
@@ -1048,7 +1050,6 @@ class Desks:
         async with http.get(f"{link.spec.url}/events", headers=headers, timeout=aiohttp.ClientTimeout(total=None, sock_read=EVENTS_SILENT_S)) as stream:
             if stream.status != 200:
                 raise DeskRefused(f"/events answered HTTP {stream.status}")
-            link.state, link.why, link.down_since_ms = "up", None, None
             self._reached(link, down if isinstance(down, str) else None)
             self._linked(link)
             self._resync(link)
@@ -1790,17 +1791,20 @@ class Desks:
         cutoff = now_ms() - IDLE_LEAVE_MS
         for held in [held for held in self._sessions.values() if held.via == "assigned" and max(held.used_ms, held.since_ms) < cutoff]:
             try:
-                await self.leave(held)
+                await self.leave(held, kept=True)
             except (DeskRefused, aiohttp.ClientError, TimeoutError, OSError) as failed:
-                _LOG.warning("rigdesk_idle_leave_failed", f"RigDesk {held.pc}: leaving the idle session failed: {failed}", pc=held.pc)
+                _LOG.warning("rigdesk_idle_leave_failed", f"RigDesk {held.pc}: leaving the idle session failed, so the session stays and leaving is tried again: {failed}", pc=held.pc)
+                continue
             _LOG.info("rigdesk_session_ended", f"RigDesk {held.pc}: {held.title} left after {IDLE_LEAVE_MS // 60_000} idle minutes", pc=held.pc)
             await self._ended(held, f"you left it after {IDLE_LEAVE_MS // 60_000} minutes without a desk call, so other agents assigned to it can use it.")
 
-    async def leave(self, held: Held) -> bool:
+    async def leave(self, held: Held, *, kept: bool = False) -> bool:
+        """Ends the session here and on the PC. With kept, a PC that cannot be told keeps the session here too, so the PC is never held by a session Rig let go."""
         if held.pc in self._adhoc:
             await self._adhoc_closed(held.pc, None)
             return True
-        if self._sessions.get(held.pc) is held:
+        ours = self._sessions.get(held.pc) is held
+        if ours:
             self._sessions.pop(held.pc)
             self._unsent.pop(held.pc, None)
         await asyncio.to_thread(self._write_state)
@@ -1808,8 +1812,15 @@ class Desks:
         if link is None:
             return True
         self._resync(link)
-        async with self._client().post(f"{link.spec.url}/leave", headers=self._headers(link, held.session), timeout=aiohttp.ClientTimeout(total=15)) as answer:
-            return answer.status == 200 and bool((await answer.json(content_type=None)).get("left"))
+        try:
+            async with self._client().post(f"{link.spec.url}/leave", headers=self._headers(link, held.session), timeout=aiohttp.ClientTimeout(total=15)) as answer:
+                return answer.status == 200 and bool((await answer.json(content_type=None)).get("left"))
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            if kept and ours and held.pc not in self._sessions:
+                self._sessions[held.pc] = held
+                await asyncio.to_thread(self._write_state)
+                self._resync(link)
+            raise
 
     async def attachment(self, held: Held, image: str) -> Path:
         return await self._fetched(self._link(held.pc), held, image)

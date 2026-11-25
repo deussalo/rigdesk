@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { contribution, durationOf, HeldRow, href, Mark, REREAD_MS, useNow, type ListProps } from '@rig/host'
+import { contribution, durationOf, HeldRow, href, Mark, REREAD_MS, useNow, type ListProps, type Refused } from '@rig/host'
 
 const server = contribution('rigdesk')
 const EVERY_MS = Math.min(REREAD_MS, 5_000)
@@ -22,13 +22,14 @@ const HELD: Readonly<Record<NonNullable<Session['holder']>, Shown>> = {
 const shownOf = (session: Session): Shown =>
   session.state !== 'up' ? LINKED[session.state] ?? { word: session.state, ink: 'fault' } : session.holder === null ? { word: 'up', ink: 'live' } : HELD[session.holder]
 
-const useSession = (graph: string, agent: string): Session | null => {
-  const [session, setSession] = useState<Session | null>(null)
+/** The agent's session, null while it holds none; a refused read keeps the last session read, or is the refusal when there is none. */
+const useSession = (graph: string, agent: string): Session | Refused | null => {
+  const [session, setSession] = useState<Session | Refused | null>(null)
   useEffect(() => {
     let live = true
     const once = async (): Promise<void> => {
       const result = await server('GET', `session?graph=${encodeURIComponent(graph)}&agent=${encodeURIComponent(agent)}`)
-      if (live) setSession(result.ok ? (result.value as { readonly session: Session | null }).session : null)
+      if (live) setSession(held => (result.ok ? (result.value as { readonly session: Session | null }).session : held !== null && !('rendered' in held) ? held : result.refused))
     }
     void once()
     const timer = setInterval(() => { void once() }, EVERY_MS)
@@ -42,6 +43,10 @@ export function RigdeskTool({ graph, agent }: ListProps<'agent_tools'>): ReactNo
   const session = useSession(graph, agent)
   const now = useNow(1000)
   if (session === null) return null
+  if ('rendered' in session) {
+    return <HeldRow mark={<Mark kind="icon" icon="desktop" label="RigDesk PC" ink="fault" />} text={`RigDesk session not read: ${session.rendered}`}
+      time="" href={href('plugin', { plugin: 'rigdesk', path: 'all' })} action={null} />
+  }
   const shown = shownOf(session)
   return (
     <HeldRow mark={<Mark kind="icon" icon="desktop" label="RigDesk PC" ink={shown.ink} />} text={`${session.pc} · ${shown.word}`}

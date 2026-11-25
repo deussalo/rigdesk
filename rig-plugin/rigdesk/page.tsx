@@ -92,15 +92,19 @@ const HOLDER: Readonly<Record<NonNullable<PcRow['holder']>, string>> = { human: 
 /** A PC's row: its client and kind under its name, who holds input or what fails under its state, who is on it or why it is down, its health figures. */
 const COLUMNS: BoardColumns = { who: '30ch', how: '20ch', figures: '30ch', end: '8ch' }
 /** What needs the operator sorts first, what is broken last. */
-const ORDER: Readonly<Record<string, number>> = { blocked: 0, held: 1, fault: 2, warn: 3, stale: 4, up: 5, connecting: 6, down: 7 }
-/** An up PC nobody holds reads as its health when that is not ok. */
+const ORDER: Readonly<Record<string, number>> = { blocked: 0, 'human has input': 1, fault: 2, 'in use': 3, warn: 4, stale: 5, up: 6, connecting: 7, down: 8 }
+/** A PC that is not up says so first, whoever holds it; then a health fault; then who holds its input; then its health when that is not ok. */
 const standingOf = (pc: PcRow): string => {
-  if (pc.holder === 'blocked') return 'blocked'
-  if (pc.state === 'up' && pc.owner !== null) return 'held'
+  if (pc.state !== 'up') return pc.state
   const verdict = pc.health?.state ?? null
-  return pc.state === 'up' && verdict !== null && verdict !== 'ok' ? verdict : pc.state
+  if (verdict === 'fault') return 'fault'
+  if (pc.holder === 'blocked') return 'blocked'
+  if (pc.holder === 'human') return 'human has input'
+  if (pc.owner !== null) return 'in use'
+  return verdict !== null && verdict !== 'ok' ? verdict : 'up'
 }
-const inkOf = (standing: string, pc: PcRow): Ink => (standing === 'blocked' ? 'hold' : standing in VERDICT_INK ? VERDICT_INK[standing as Verdict] : INK[pc.state])
+const WAITING = new Set(['blocked', 'human has input'])
+const inkOf = (standing: string, pc: PcRow): Ink => (WAITING.has(standing) ? 'hold' : standing in VERDICT_INK ? VERDICT_INK[standing as Verdict] : INK[pc.state])
 const rankOf = (pc: PcRow): number => ORDER[standingOf(pc)] ?? 5
 const byStanding = (one: PcRow, other: PcRow): number => {
   const apart = rankOf(one) - rankOf(other)
@@ -122,7 +126,7 @@ function useRead<T>(path: string, everyMs: number = EVERY_MS): T | Refused | nul
     let live = true
     const once = async (): Promise<void> => {
       const result = await routes('GET', path)
-      if (live) setRead(result.ok ? result.value as T : result.refused)
+      if (live) setRead(held => (result.ok ? result.value as T : valueOf(held) ?? result.refused))
     }
     void once()
     const timer = setInterval(() => { void once() }, everyMs)
@@ -170,15 +174,19 @@ const openDesk = async (graph: string, agent: string): Promise<Refused | null> =
 }
 
 /** Who a grant goes to: one agent, or every agent in a graph, picked by graph and then by title. */
-type Grantee = { readonly graph: string | null; readonly agent: string | null; readonly grant: string; readonly fields: (about: string) => ReactNode; readonly none: boolean }
+type Grantee = {
+  readonly graph: string | null; readonly agent: string | null; readonly grant: string; readonly fields: (about: string) => ReactNode; readonly none: boolean; readonly unread: Refused | null
+}
 
 function useGrantee(): Grantee {
-  const graphs = (lastOf(useAsked(GRAPHS)) ?? []).flatMap(row => (row.type === 'graph' && !row.flow ? [row.name] : []))
+  const graphsRead = useAsked(GRAPHS)
+  const graphs = (lastOf(graphsRead) ?? []).flatMap(row => (row.type === 'graph' && !row.flow ? [row.name] : []))
   const labelOf = useGraphLabel()
   const [graph, setGraph] = useState<string | null>(null)
   const chosen = graph ?? graphs[0] ?? null
-  const agents = (lastOf(useAsked(chosen === null ? null : { route: get_graph_cards, params: { name: chosen }, query: { space: ALL_SPACE, limit: AGENTS_OFFERED } }))?.cards ?? [])
-    .map(card => ({ id: card.agent_id, label: card.title }))
+  const cardsRead = useAsked(chosen === null ? null : { route: get_graph_cards, params: { name: chosen }, query: { space: ALL_SPACE, limit: AGENTS_OFFERED } })
+  const agents = (lastOf(cardsRead)?.cards ?? []).map(card => ({ id: card.agent_id, label: card.title }))
+  const unread = graphsRead.state === 'refused' ? told('graphs not read', graphsRead.refused) : cardsRead.state === 'refused' ? told('agents not read', cardsRead.refused) : null
   const [agent, setAgent] = useState(WHOLE_GRAPH)
   const picked = agents.some(each => each.id === agent) ? agent : WHOLE_GRAPH
   const fields = (about: string): ReactNode => (
@@ -189,7 +197,8 @@ function useGrantee(): Grantee {
         onChange={value => { setAgent(textOf(value)) }} about={about} />
     </>
   )
-  return { graph: chosen, agent: picked === WHOLE_GRAPH ? null : picked, grant: picked === WHOLE_GRAPH ? `graph:${chosen ?? ''}` : `agent:${picked}`, fields, none: graphs.length === 0 }
+  return { graph: chosen, agent: picked === WHOLE_GRAPH ? null : picked, grant: picked === WHOLE_GRAPH ? `graph:${chosen ?? ''}` : `agent:${picked}`, fields,
+    none: graphs.length === 0 && graphsRead.state !== 'refused', unread }
 }
 
 /** A standing grant to any agent, or to every agent in a graph, picked by title. */
@@ -204,6 +213,7 @@ function Assign({ pc, forFleet }: { readonly pc: PcRow; readonly forFleet: boole
   if (who.none) return <Quiet>no graph to assign it in</Quiet>
   return (
     <BoardForm label={`assign ${pc.name}`} onLeave={() => undefined}>
+      {who.unread === null ? null : <Refusal refused={who.unread} />}
       {who.fields(`It acts on this PC with no share link, with desk/join(pc), across restarts, until unassigned.${forFleet ? '' : ' An agent is also given the desk server; every agent in a graph needs desk opened for the graph.'}`)}
       <BoardBar><Action label="assign" tone="primary" pending="assigning…" disabled={who.graph === null || pc.assigned.some(each => each.grantee === who.grant)} onInvoke={assign} /></BoardBar>
     </BoardForm>

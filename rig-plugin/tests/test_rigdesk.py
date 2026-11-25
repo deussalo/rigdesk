@@ -216,7 +216,7 @@ def test_a_session_that_ends_by_itself_sends_the_agent_nothing_and_its_next_desk
     async def seat_of(*_args: object) -> SeatId:
         return SeatId(GraphName("g"), NodeId("n"))
 
-    async def leave(held: Held) -> bool:
+    async def leave(held: Held, *, kept: bool = False) -> bool:  # noqa: ARG001
         desks._sessions.pop(held.pc)
         return True
 
@@ -386,7 +386,7 @@ def test_always_allow_on_a_rigdesk_pc_grants_and_joins_through_join_and_unassign
                 held = desks._sessions[pc] = Held(pc, agent, graph, node, title, "s", now_ms(), via)  # type: ignore[arg-type]
                 return held
 
-            async def leave(held: Held) -> bool:
+            async def leave(held: Held, *, kept: bool = False) -> bool:  # noqa: ARG001
                 desks._sessions.pop(held.pc)
                 return True
 
@@ -443,7 +443,7 @@ def test_an_assigned_session_idle_five_minutes_leaves_the_pc_but_a_link_session_
             desks._sessions["front"] = Held("front", "a2", "g", "n", "B", "s", stale, "link")
             desks._sessions["back"] = Held("back", "a3", "g", "n", "C", "s", stale, "assigned", used_ms=now_ms())
 
-            async def leave(held: Held) -> bool:
+            async def leave(held: Held, *, kept: bool = False) -> bool:  # noqa: ARG001
                 left.append(held.pc)
                 desks._sessions.pop(held.pc)
                 return True
@@ -2152,6 +2152,80 @@ def test_every_access_grant_rigdesk_asks_for_is_the_operators_alone() -> None:
         await _ask_invite(desks, call, "deus", "rigdesk://deus/x#y")  # type: ignore[arg-type]
         thens = [given[4] for given in asked]
         assert len(thens) == 5 and all(then.operator_only for then in thens), thens
+
+    asyncio.run(run())
+
+
+
+
+def test_a_stock_pc_down_behind_a_bridge_that_reconnects_keeps_when_it_went_down() -> None:
+    from aiohttp import ClientSession, web
+    said = {"down": "the PC is off"}
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "os": "windows", "boot": "b", **said})
+
+    async def mcp(_request: web.Request) -> web.Response:
+        return web.json_response({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}})
+
+    async def events(request: web.Request) -> web.StreamResponse:
+        stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await stream.prepare(request)
+        await asyncio.sleep(0.1)
+        return stream
+
+    async def run() -> None:
+        app = web.Application()
+        app.router.add_get("/health", health)
+        app.router.add_post("/mcp", mcp)
+        app.router.add_get("/events", events)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        with tempfile.TemporaryDirectory() as state:
+            token = Path(state) / "token"
+            token.write_text("t" * 32)
+            desks = Desks(SimpleNamespace(state_dir=Path(state), report=lambda *_args: None, forget=lambda *_args: None))  # type: ignore[arg-type]
+            desks._boots["deus"] = "b"
+            went_down = now_ms() - 60_000
+            link = desks._pcs["deus"] = PcLink("deus", DeskPc(url=f"http://127.0.0.1:{runner.addresses[0][1]}", token_file=str(token)), state="down", why="the bridge is down")
+            link.down_since_ms = went_down
+            desks._http = ClientSession()
+            try:
+                for _ in range(2):
+                    await desks._connected(link)
+                    assert (link.state, link.why, link.down_since_ms) == ("down", "the PC is off", went_down), (link.state, link.why, link.down_since_ms)
+                said.clear()
+                await desks._connected(link)
+                assert (link.state, link.down_since_ms) == ("up", None), (link.state, link.down_since_ms)
+            finally:
+                await desks._http.close()
+                await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_an_idle_session_the_pc_cannot_be_told_to_end_stays_and_its_agent_is_not_told_it_left() -> None:
+    from aiohttp import ClientSession
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as state:
+            token = Path(state) / "token"
+            token.write_text("t" * 32)
+            desks = Desks(SimpleNamespace(state_dir=Path(state)))  # type: ignore[arg-type]
+            import socket
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                closed = probe.getsockname()[1]
+            desks._pcs["deus"] = PcLink("deus", DeskPc(url=f"http://127.0.0.1:{closed}", token_file=str(token)), state="up")
+            held = desks._sessions["deus"] = Held("deus", "a1", "g", "n", "A", "s", now_ms() - 6 * 60_000, "assigned")
+            desks._http = ClientSession()
+            try:
+                await desks._idle_leaves()
+                assert desks._sessions.get("deus") is held, "the session the PC still holds stays"
+                assert desks.ended_why("a1", "g") is None, desks.ended_why("a1", "g")
+            finally:
+                await desks._http.close()
 
     asyncio.run(run())
 
