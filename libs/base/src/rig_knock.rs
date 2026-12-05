@@ -226,8 +226,9 @@ pub struct NoTapHere {
 }
 
 /// Whether a proved knock may get in with no tap on this phone's own say: Rig vouched that the operator assigned the phone
-/// to its agent, the person turned on [`ASSIGNED_NO_TAP`] and sharing runs. RigDesk pins approve-mode to password and lets
-/// a Rig knock in on the person's tap under it, so the approve mode is no choice of theirs and decides nothing here. Err
+/// to its agent, the person turned on [`ASSIGNED_NO_TAP`] and sharing runs. A proved Rig knock gets in on the person's tap
+/// under any approve mode ([`may_authorize`]), the person's choice on Android and pinned to password on desktop, so the
+/// approve mode decides nothing here. Err
 /// says why the person is asked instead. No other Rig agent may be in either, which [`reserve`] decides as it takes the slot.
 pub fn admits_assigned(vouch: &Vouch, here: NoTapHere) -> Result<(), &'static str> {
     match () {
