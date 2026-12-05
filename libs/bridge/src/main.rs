@@ -20,6 +20,8 @@
 //! It is not an argument so that a Rig newer than this binary can set it for an older one, which ignores it.
 //! With no `--password-file`, only a connection the person at the PC allows on Rig's `POST /offer` carries a session (see
 //! `knock`); with one, such a connection carries the session the same way, and the password serves unattended access.
+//! `--once` with neither `--password-file` nor `--invite-file` is a desk/connect by ID alone: nothing is dialed until
+//! `POST /offer` knocks, the allowed connection is the one session (`logged in …` on stdout), and the bridge exits with it.
 //! Each `--mcp-server` names an MCP server on the PC's own address (a phone's native tools, say), offered to the holding
 //! agent as a found server; the `--mcp-token-file` after it holds the bearer that server wants.
 //! The passwords and the API bearer are read from files (0600) so they never sit on a command line.

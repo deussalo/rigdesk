@@ -9,8 +9,9 @@
 //!
 //! A knock may also vouch for one more fact, under a domain of its own, so a proof for one fact proves no other
 //! ([`Vouch`]): the ask the person already accepted on Rig Assistant's notification (`one_tap`), which opens that ask
-//! alone, or that the operator assigned this phone to the agent, which the phone may let in with no tap while its person
-//! allows it in their settings.
+//! alone; that the operator accepted the ask in Rig, for an agent's desk/connect by this phone's ID alone, which the phone
+//! lets in with no tap while screen sharing runs; or that the operator assigned this phone to the agent, which the phone
+//! may let in with no tap while its person allows it in their settings.
 //!
 //! Anything else that calls itself Rig gets no prompt, no Allow and keeps no name of its own on this device.
 //!
@@ -29,6 +30,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 const DOMAIN: &str = "rigdesk-knock-v1";
 const DOMAIN_ASK: &str = "rigdesk-knock-ask-v1";
 const DOMAIN_ASSIGNED: &str = "rigdesk-knock-assigned-v1";
+const DOMAIN_RIG_ACCEPTED: &str = "rigdesk-knock-rig-accepted-v1";
 const NONCE_BYTES: usize = 32;
 const CLAIMED_NAME: &str = "rig agent";
 /// The login id of Rig's knock, which the phone's notification goes by.
@@ -67,25 +69,33 @@ pub enum Vouch {
     Accepted(String),
     /// The operator assigned this phone to the agent: a desk/join under its standing grant.
     Assigned,
+    /// The operator accepted this ask in Rig: a desk/connect by this phone's ID alone, which the person may also accept here.
+    RigAccepted(String),
 }
+
+/// What the phone answers a knock the operator accepted in Rig while screen sharing is off: Android lets nothing capture the
+/// screen without the person's own tap, so their Accept on Rig Assistant's notification is still needed. Rig reads these words.
+pub const RIG_ACCEPT_UNSHARED: &str = "Screen sharing is off on this phone, so only its person's tap can let the agent in";
 
 impl Vouch {
     /// A knock's vouch, as its fields say it: an ask and assigned together are no knock Rig makes.
     pub fn of(knock: &RigKnock) -> Result<Vouch, Refusal> {
-        match (knock.ask.is_empty(), knock.assigned) {
-            (true, false) => Ok(Vouch::Nothing),
-            (false, false) => Ok(Vouch::Accepted(knock.ask.clone())),
-            (true, true) => Ok(Vouch::Assigned),
-            (false, true) => Err(Refusal::BadProof),
+        match (knock.ask.is_empty(), knock.assigned, knock.rig_accepted) {
+            (true, false, false) => Ok(Vouch::Nothing),
+            (false, false, false) => Ok(Vouch::Accepted(knock.ask.clone())),
+            (true, true, false) => Ok(Vouch::Assigned),
+            (false, false, true) => Ok(Vouch::RigAccepted(knock.ask.clone())),
+            _ => Err(Refusal::BadProof),
         }
     }
 
-    /// The knock's fields for this vouch: its ask and assigned.
-    pub fn fields(&self) -> (String, bool) {
+    /// The knock's fields for this vouch: its ask, assigned and rig_accepted.
+    pub fn fields(&self) -> (String, bool, bool) {
         match self {
-            Vouch::Nothing => (String::new(), false),
-            Vouch::Accepted(ask) => (ask.clone(), false),
-            Vouch::Assigned => (String::new(), true),
+            Vouch::Nothing => (String::new(), false, false),
+            Vouch::Accepted(ask) => (ask.clone(), false, false),
+            Vouch::Assigned => (String::new(), true, false),
+            Vouch::RigAccepted(ask) => (ask.clone(), false, true),
         }
     }
 }
@@ -98,6 +108,7 @@ impl Login<'_> {
             Vouch::Nothing => DOMAIN,
             Vouch::Accepted(_) => DOMAIN_ASK,
             Vouch::Assigned => DOMAIN_ASSIGNED,
+            Vouch::RigAccepted(_) => DOMAIN_RIG_ACCEPTED,
         };
         let mut fields: Vec<&[u8]> = vec![
             domain.as_bytes(),
@@ -109,7 +120,7 @@ impl Login<'_> {
             agent_id.as_bytes(),
             agent_title.as_bytes(),
         ];
-        if let Vouch::Accepted(ask) = vouch {
+        if let Vouch::Accepted(ask) | Vouch::RigAccepted(ask) = vouch {
             fields.push(ask.as_bytes());
         }
         let mut out = Vec::new();
@@ -227,6 +238,17 @@ pub fn admits_assigned(vouch: &Vouch, here: NoTapHere) -> Result<(), &'static st
     }
 }
 
+/// Whether a knock the operator accepted in Rig may get in with no tap: only while screen sharing runs, as Android
+/// captures nothing without the person's own tap. Err is what the knock is refused with, so Rig tells the agent and the
+/// person's notification stays up. No other Rig agent may be in either, which [`reserve`] decides.
+pub fn admits_rig_accepted(vouch: &Vouch, sharing: bool) -> Result<(), &'static str> {
+    match vouch {
+        Vouch::RigAccepted(_) if sharing => Ok(()),
+        Vouch::RigAccepted(_) => Err(RIG_ACCEPT_UNSHARED),
+        _ => Err("the knock is not vouched accepted in Rig"),
+    }
+}
+
 /// Takes the one Rig agent slot for connection `conn` before its login is sent, so two knocks at once cannot both get in
 /// as assigned: false while another connection's Rig agent is in or on its way in.
 pub fn reserve(conn: i32, by: JoinedBy) -> bool {
@@ -272,6 +294,8 @@ pub enum JoinedBy {
     Unattended,
     /// An agent the operator assigned this phone to, with no tap, as the person's own setting allows.
     Assigned,
+    /// The operator's Accept in Rig for a desk/connect by this phone's ID, with no tap, while sharing ran.
+    InRig,
 }
 
 /// Who joined and how, as the person at the device reads it.
@@ -296,6 +320,7 @@ impl Joined {
             JoinedBy::RigAccept => "By your Rig Accept, saved password.",
             JoinedBy::Unattended => "By saved password, nobody asked.",
             JoinedBy::Assigned => "With no tap: assigned in Rig, and your setting allows it.",
+            JoinedBy::InRig => "By your Accept in Rig.",
         }
     }
 }
@@ -352,7 +377,7 @@ mod tests {
     }
 
     fn vouching(key: &sign::SecretKey, login: &Login, vouch: Vouch) -> RigKnock {
-        let (ask, assigned) = vouch.fields();
+        let (ask, assigned, rig_accepted) = vouch.fields();
         RigKnock {
             signature: sign::sign_detached(&login.message("agent_a", "Builder", &vouch), key).to_bytes().to_vec().into(),
             agent_id: "agent_a".into(),
@@ -360,6 +385,7 @@ mod tests {
             dialer: login.dialer.to_string(),
             ask,
             assigned,
+            rig_accepted,
             ..Default::default()
         }
     }
@@ -434,6 +460,34 @@ mod tests {
         assert_eq!(check(Some(&public), Some(&both), &here), Err(Refusal::BadProof), "an ask and an assignment together");
         let elsewhere = vouching(&secret, &login(b"another connection's nonce", RIG), Vouch::Assigned);
         assert_eq!(check(Some(&public), Some(&elsewhere), &here), Err(Refusal::BadProof), "replayed from another connection");
+    }
+
+    #[test]
+    fn a_knock_accepted_in_rig_proves_that_ask_alone_and_is_no_persons_accept() {
+        let (public, secret) = sign::gen_keypair();
+        let here = login(NONCE, RIG);
+        let good = vouching(&secret, &here, Vouch::RigAccepted("desk_1".into()));
+        assert_eq!(check(Some(&public), Some(&good), &here).unwrap().vouch, Vouch::RigAccepted("desk_1".into()));
+        let as_tap = RigKnock { rig_accepted: false, ..good.clone() };
+        assert_eq!(check(Some(&public), Some(&as_tap), &here), Err(Refusal::BadProof), "Rig's Accept read as the person's");
+        let moved = RigKnock { ask: "desk_2".into(), ..good.clone() };
+        assert_eq!(check(Some(&public), Some(&moved), &here), Err(Refusal::BadProof), "an ask Rig did not sign");
+        let no_ask = RigKnock { ask: Default::default(), ..good.clone() };
+        assert_eq!(check(Some(&public), Some(&no_ask), &here), Err(Refusal::BadProof), "Rig's Accept names the ask it accepted");
+        let raised = RigKnock { rig_accepted: true, ..knock_for(&secret, &here, "desk_1") };
+        assert_eq!(check(Some(&public), Some(&raised), &here), Err(Refusal::BadProof), "a tap's proof raised to Rig's Accept");
+        let assigned = RigKnock { assigned: true, ..good };
+        assert_eq!(check(Some(&public), Some(&assigned), &here), Err(Refusal::BadProof), "with assigned");
+    }
+
+    #[test]
+    fn a_knock_accepted_in_rig_gets_in_with_no_tap_only_while_sharing_runs() {
+        let vouch = Vouch::RigAccepted("desk_1".into());
+        assert_eq!(admits_rig_accepted(&vouch, true), Ok(()));
+        assert_eq!(admits_rig_accepted(&vouch, false), Err(RIG_ACCEPT_UNSHARED));
+        assert!(admits_rig_accepted(&Vouch::Accepted("desk_1".into()), true).is_err(), "the person's tap goes by one_tap alone");
+        assert!(admits_rig_accepted(&Vouch::Nothing, true).is_err());
+        assert!(admits_rig_accepted(&Vouch::Assigned, true).is_err());
     }
 
     #[test]

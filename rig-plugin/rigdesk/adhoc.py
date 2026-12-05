@@ -1,8 +1,10 @@
-"""Ad-hoc joins: a PC Rig was never set up for, joined by the RustDesk ID and the password the operator handed an agent.
+"""Ad-hoc joins: a PC Rig was never set up for, joined by the RustDesk ID and the password the operator handed an agent, or by the ID alone,
+which the device's person or the operator in Rig then lets in (knocks.py).
 
-The operator handing them over is the consent. rigdesk-bridge runs with --once: it logs in at once, holds that one connection, never retries a
+With a password, the operator handing it over is the consent. rigdesk-bridge runs with --once: it logs in at once, holds that one connection, never retries a
 refused login and exits when the session ends, since a one-time password stops working when its connection closes. The password reaches the
-bridge only through a file this user alone reads, deleted with the session, never through its argv, env or log."""
+bridge only through a file this user alone reads, deleted with the session, never through its argv, env or log. With the ID alone the bridge
+runs with --once and no password: it dials nothing until Rig's POST /offer knocks, and the connection the person allowed is its one session."""
 from __future__ import annotations
 
 import asyncio
@@ -38,10 +40,17 @@ class Target:
 
 @dataclass(frozen=True)
 class Route:
-    """One way to reach the PC: the bridge's arguments for it, in words, and the RigDesk PC of ours it tries, if it is one."""
+    """One way to reach the PC: the bridge's arguments for it, in words, and the PC of ours it tries, if it is one: a settings entry (rigdesk),
+    or a phone whose Rig Assistant hello says this ID and the tailnet address dialed (phone)."""
     argv: tuple[str, ...]
     words: str
     rigdesk: str | None = None
+    phone: str | None = None
+
+    @property
+    def ours(self) -> str | None:
+        """The PC of ours this route tries, in words; None for a route to a PC that is none of ours."""
+        return self.rigdesk or (None if self.phone is None else f"phone {self.phone}")
 
 
 type Outcome = tuple[Literal["logged in", "refused", "failed"], str]
@@ -51,7 +60,7 @@ class NotOnTailnet(Exception):
     """A tailnet name that does not lead only to tailnet addresses: a direct session has no RustDesk encryption, so it is not dialed."""
 
 
-def _ipv4(text: str) -> ipaddress.IPv4Address | None:
+def ipv4(text: str) -> ipaddress.IPv4Address | None:
     try:
         return ipaddress.IPv4Address(text)
     except ValueError:
@@ -63,7 +72,7 @@ def tailnet_peer(host: str) -> str | None:
     name, colon, given = host.lower().partition(":")
     if colon and not (given.isdecimal() and 1 <= int(given) <= 65535):
         return None
-    address = _ipv4(name)
+    address = ipv4(name)
     if not (address in TAILNET if address is not None else _TAILNET_NAME.match(name)):
         return None
     return f"{name}:{int(given) if colon else DIRECT_PORT}"
@@ -119,12 +128,12 @@ async def lookup(name: str) -> list[str]:
 async def tailnet_address(peer: str) -> str:
     """The address:port to dial for a tailnet peer. A name is resolved here and its address handed on, so what was checked is what the bridge dials."""
     name, port = peer.rsplit(":", 1)
-    if _ipv4(name) is not None:
+    if ipv4(name) is not None:
         return peer
     addresses = await lookup(name)
     if not addresses:
         raise NotOnTailnet(f"{name} has no address here, so it was not dialed: is this machine on that tailnet?")
-    outside = [each for each in addresses if (address := _ipv4(each)) is None or address not in TAILNET]
+    outside = [each for each in addresses if (address := ipv4(each)) is None or address not in TAILNET]
     if outside:
         raise NotOnTailnet(f"{name} leads to {', '.join(outside)}, outside the tailnet, so it was not dialed")
     return f"{addresses[0]}:{port}"
@@ -156,6 +165,24 @@ async def outcome(process: asyncio.subprocess.Process) -> Outcome:
         return await asyncio.wait_for(read(), LOGIN_LIMIT_S)
     except TimeoutError:
         return "failed", f"no login within {LOGIN_LIMIT_S:g} s"
+
+
+async def listening(process: asyncio.subprocess.Process) -> str | None:
+    """A knock-once bridge's start, read from its stdout: None once its agent API listens, else why it never did."""
+    assert process.stdout is not None, "the bridge's stdout is a pipe"
+    async def read() -> str | None:
+        assert process.stdout is not None
+        while raw := await process.stdout.readline():
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("listening"):
+                return None
+            if line.startswith(("refused", "failed")):
+                return line
+        return f"rigdesk-bridge exited with code {await process.wait()} before it listened"
+    try:
+        return await asyncio.wait_for(read(), REACH_LIMIT_S * 5)
+    except TimeoutError:
+        return f"rigdesk-bridge did not listen within {REACH_LIMIT_S * 5:g} s"
 
 
 async def ended(process: asyncio.subprocess.Process) -> str:

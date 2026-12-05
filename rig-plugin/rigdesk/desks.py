@@ -30,7 +30,7 @@ from core.sdk.host import LiveEnding, PluginHost, PluginWords, PROVIDED, TASKS
 from core.sdk.model import AgentId, GraphName, Refused, RefusedOutcome, SeatId
 from core.sdk.nodes import Shape
 
-from . import adhoc, prompts
+from . import adhoc, knocks, prompts
 from .health import STATES, History, Health, Thresholds, health, samples_of
 
 ID = "rigdesk"
@@ -131,10 +131,9 @@ class StockRemote(Shape):
                                                                                  "by direct IP over the tailnet (peer) or by its RustDesk ID through the ID server (id)."})
     peer: Annotated[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9.:\[\]-]{1,255}$")] | None, Field(description="The PC on the tailnet: its MagicDNS name or 100.x address, with :port if not 21118.")] = None
     id: Annotated[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{6,32}$")] | None, Field(description="The PC's RustDesk ID, digits without spaces, for a PC registered with the id_server instead of on the tailnet.")] = None
-    login_id: Annotated[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{6,32}$")] | None, Field(description="With peer: the RustDesk ID this device shows, digits without spaces. "
-                                                                                                                   "An invite the device makes is redeemed only through the entry naming its ID, "
-                                                                                                                   "and a phone whose Rig Assistant says this ID is asked desk/request's prompt "
-                                                                                                                   "there as one notification, even with RigDesk's screen sharing off.")] = None
+    login_id: Annotated[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{6,32}$")] | None, Field(description="Optional, with peer: the RustDesk ID this device shows, digits without spaces. Rig needs none for a phone: "
+                                                                                                                   "its Rig Assistant hello says its ID and tailnet address, which link it to the entry whose peer is that address. "
+                                                                                                                   "Set, it names the ID outright.")] = None
     password_file: Annotated[str | None, Field(description="A file readable by this user alone holding the PC's RustDesk permanent password, for unattended access. "
                                                        "Unset, an agent joins only when the person at the PC presses Allow on desk/request's prompt there.")] = None
     viewer_port: Annotated[int | None, Field(ge=1, le=65535, description="Where the bridge relays its session to RigDesk GUIs, on loopback (publish it with tailscale serve --tcp); unset, no GUI can attach.")] = None
@@ -290,6 +289,9 @@ class Grants(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     pcs: dict[PcName, tuple[Grantee, ...]] = {}
     shell: dict[PcName, dict[Grantee, ShellLevel]] = {}
+    # Standing grants to a device by RustDesk ID, made by the operator's Always allow on a desk/connect with a password: who may desk/connect
+    # to it with no ask. The password lives in SECRETS/idgrant-<id>.password, never here.
+    ids: dict[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{6,32}$")], tuple[Grantee, ...]] = {}
 
 
 @dataclass(frozen=True)
@@ -558,6 +560,8 @@ class Desks:
         # Why an agent's session ended without its asking, by (agent, graph): its next desk call's refusal says so, until it joins again.
         self._ended_why: dict[tuple[str, str], str] = {}
         self.prompts: dict[str, prompts.Prompt] = {}
+        # Each desk/connect by ID alone waiting on the device's person or the operator, by its ask (knocks.py).
+        self.knocks: dict[str, knocks.Knock] = {}
         self.person_answered: set[str] = set()
         # Why the PC's own prompt for the last request on it could not be shown, by PC, for the operator's Accept that then finds no login.
         self.unshown: dict[str, str] = {}
@@ -601,6 +605,7 @@ class Desks:
         await asyncio.gather(*tasks, return_exceptions=True)
         await self._adhoc_end_all()
         await prompts.end_all(self)
+        await knocks.end_all(self)
         for asked in self._asked.values():
             if asked.expiry is not None:
                 asked.expiry.cancel()
@@ -698,7 +703,7 @@ class Desks:
             held = self.granted(pc)
             if grantee in held:
                 return False
-            await self._save_grants(Grants(pcs=self._grants.pcs | {pc: (*held, grantee)}, shell=self._grants.shell))
+            await self._save_grants(Grants(pcs=self._grants.pcs | {pc: (*held, grantee)}, shell=self._grants.shell, ids=self._grants.ids))
             return True
 
     async def unassign(self, pc: str, grantee: str) -> bool:
@@ -708,7 +713,7 @@ class Desks:
             if grantee not in held:
                 return False
             left = tuple(each for each in held if each != grantee)
-            await self._save_grants(Grants(pcs={name: grantees for name, grantees in (self._grants.pcs | {pc: left}).items() if grantees}, shell=self._grants.shell))
+            await self._save_grants(Grants(pcs={name: grantees for name, grantees in (self._grants.pcs | {pc: left}).items() if grantees}, shell=self._grants.shell, ids=self._grants.ids))
         await prompts.unassigned(self, pc)
         session = self._sessions.get(pc)
         if session is not None and session.via == "assigned" and not _grants(left, session.agent, session.graph):
@@ -718,6 +723,43 @@ class Desks:
                 await self._unassigned(pc)
         return True
 
+    def id_granted(self, rustdesk_id: str, agent: str, graph: str) -> bool:
+        """Whether this agent, or its graph, holds the operator's Always allow for the device with this RustDesk ID."""
+        return _grants(self._grants.ids.get(rustdesk_id, ()), agent, graph)
+
+    def id_grants(self) -> dict[str, tuple[str, ...]]:
+        return dict(self._grants.ids)
+
+    async def grant_id(self, rustdesk_id: str, grantee: str, password: str) -> bool:
+        """The operator's Always allow on a desk/connect: the password is kept for that ID, and grantee may desk/connect to it with no ask from now on.
+        False when grantee held the grant already; the password kept is then the one just accepted."""
+        await self._keep_secret(f"idgrant-{rustdesk_id}", "password", password)
+        async with self._granting:
+            held = self._grants.ids.get(rustdesk_id, ())
+            if grantee in held:
+                return False
+            await self._save_grants(Grants(pcs=self._grants.pcs, shell=self._grants.shell, ids=self._grants.ids | {rustdesk_id: (*held, grantee)}))
+            return True
+
+    async def ungrant_id(self, rustdesk_id: str, grantee: str) -> bool:
+        """Takes one standing grant to an ID away; with nobody left holding one, its kept password is deleted. False when there was none."""
+        async with self._granting:
+            held = self._grants.ids.get(rustdesk_id, ())
+            if grantee not in held:
+                return False
+            left = tuple(each for each in held if each != grantee)
+            await self._save_grants(Grants(pcs=self._grants.pcs, shell=self._grants.shell,
+                                           ids={each: grantees for each, grantees in (self._grants.ids | {rustdesk_id: left}).items() if grantees}))
+        if not left:
+            await asyncio.to_thread((SECRETS / f"idgrant-{rustdesk_id}.password").expanduser().unlink, missing_ok=True)
+        return True
+
+    async def _granted_password(self, rustdesk_id: str) -> str | None:
+        try:
+            return (await asyncio.to_thread((SECRETS / f"idgrant-{rustdesk_id}.password").expanduser().read_text)).strip() or None
+        except OSError:
+            return None
+
     async def _prune_grants(self) -> None:
         """A standing grant exists only on a PC set up in Rig, and a shell grant only on a RigDesk PC: a PC removed from settings,
         or a stock PC now, loses its grants."""
@@ -726,7 +768,7 @@ class Desks:
             shell = {pc: levels for pc, levels in self._grants.shell.items() if (link := self._pcs.get(pc)) is not None and link.spec.stock is None}
             if kept != self._grants.pcs or shell != self._grants.shell:
                 gone = sorted((set(self._grants.pcs) - set(kept)) | (set(self._grants.shell) - set(shell)))
-                await self._save_grants(Grants(pcs=kept, shell=shell))
+                await self._save_grants(Grants(pcs=kept, shell=shell, ids=self._grants.ids))
                 _LOG.warning("rigdesk_grants_pruned", f"RigDesk: {', '.join(gone)} left Rig's settings or changed kind, so their grants were removed", pcs=", ".join(gone))
 
     def shell_granted(self, pc: str) -> dict[str, ShellLevel]:
@@ -753,7 +795,7 @@ class Desks:
             changed = {each: held for each, held in granted.items() if each != grantee}
             if level is not None:
                 changed[grantee] = level
-            await self._save_grants(Grants(pcs=self._grants.pcs, shell={name: levels for name, levels in (self._grants.shell | {pc: changed}).items() if levels}))
+            await self._save_grants(Grants(pcs=self._grants.pcs, shell={name: levels for name, levels in (self._grants.shell | {pc: changed}).items() if levels}, ids=self._grants.ids))
             return True
 
     # --- the ID server's health ---
@@ -1179,6 +1221,7 @@ class Desks:
             TASKS.spawn(f"rigdesk-samples-{link.name}", self._catch_up(link, int(event.get("sample") or 0)))
         if kind == "offer":
             prompts.answered(self, link, event)
+            knocks.answered(self, link, event)
         if held is not None and (kind != "revoked" or held.agent == event.get("agent_id")):
             key = f"{self._boots.get(pc, '')}:{event_id}" if event_id else f"{self._boots.get(pc, '')}:gap:{now_ms()}"
             promised = held.refused_human
@@ -1257,11 +1300,35 @@ class Desks:
         stocks = {name: link.spec.stock for name, link in self._pcs.items() if link.spec.stock is not None and name not in self._adhoc}
         if not stocks:
             return {}
+        phones = await self.phones()
+        ids = await self._entry_ids(stocks, phones)
+        return {name: prompts.one_tap_of(ids[name], phones) if stock.peer is not None else
+                prompts.OneTap("no_link_match", None, "it is reached through the ID server; one tap needs a phone on the tailnet (peer)")
+                for name, stock in stocks.items()}
+
+    async def phones(self) -> list[prompts.LinkedPhone] | str:
+        """Rig Assistant's phones as their hellos said, or why they could not be read."""
         try:
-            phones: list[prompts.LinkedPhone] | str = await PROVIDED.ask(prompts.PHONES, None)
+            return await PROVIDED.ask(prompts.PHONES, None)
         except Refused as unread:
-            phones = unread.rendered
-        return {name: prompts.one_tap_of(stock.peer, stock.login_id, phones) for name, stock in stocks.items()}
+            return unread.rendered
+
+    @staticmethod
+    async def _entry_ids(stocks: dict[str, StockRemote], phones: list[prompts.LinkedPhone] | str) -> dict[str, str | None]:
+        """Each stock entry's RustDesk ID, as its id or login_id names it, or as the phone at its tailnet address says (prompts.entry_id)."""
+        async def addresses(stock: StockRemote) -> list[str]:
+            if stock.login_id is not None or stock.peer is None or isinstance(phones, str):
+                return []
+            host, _ = adhoc.host_port(stock.peer)
+            return [host] if adhoc.ipv4(host) is not None else await adhoc.lookup(host)
+        found = await asyncio.gather(*(addresses(stock) for stock in stocks.values()))
+        return {name: prompts.entry_id(stock.login_id, stock.id, at, phones) for (name, stock), at in zip(stocks.items(), found, strict=True)}
+
+    async def devices_of(self, rustdesk_id: str, stocks: dict[str, StockRemote]) -> tuple[list[str], list[prompts.LinkedPhone] | str]:
+        """The settings entries among stocks that are the device with this RustDesk ID, by prompts.entry_id, with the phones read for it."""
+        phones = await self.phones()
+        ids = await self._entry_ids(stocks, phones)
+        return sorted(name for name, each in ids.items() if each == rustdesk_id), phones
 
     async def one_tap(self, pc: str) -> prompts.OneTap | None:
         return (await self.one_taps()).get(pc)
@@ -1914,6 +1981,10 @@ class Desks:
         link = self._pcs.get(pc)
         return "root" if link is not None and link.os == "linux" else "SYSTEM"
 
+    def entries_named(self) -> set[str]:
+        """The PCs set up in Rig's settings, by name, with no ad-hoc one among them."""
+        return {name for name in self._pcs if name not in self._adhoc}
+
     def entries(self) -> tuple[PcEntry, ...]:
         rows: list[PcEntry] = []
         for name, link in sorted(self._pcs.items()):
@@ -1940,9 +2011,11 @@ class Desks:
         return None if kept is None else {"id": kept.id, "via": kept.words}
 
     @staticmethod
-    async def _adhoc_routes(target: adhoc.Target, settings: RigdeskSettings, key_file: Path, busy: set[str]) -> list[adhoc.Route]:
-        """The tailnet peer or the ID server the ID names; or, for a bare ID, each PC of ours on the tailnet that answers and no other agent holds (a RigDesk PC, or
-        one reached by peer, such as RigDesk on a phone), then RustDesk's public server."""
+    async def _adhoc_routes(target: adhoc.Target, settings: RigdeskSettings, key_file: Path, busy: set[str],
+                            phones: list[prompts.LinkedPhone] | str = "") -> list[adhoc.Route]:
+        """The tailnet peer or the ID server the ID names; or, for a bare ID, the phone whose Rig Assistant hello says this ID, at the tailnet address
+        it says; then each PC of ours on the tailnet that answers and no other agent holds (a RigDesk PC, or one reached by peer, such as RigDesk on a
+        phone); then the ID server."""
         if target.peer is not None:
             try:
                 address = await adhoc.tailnet_address(target.peer)
@@ -1955,26 +2028,48 @@ class Desks:
                 if name not in busy and (pc.stock is None or pc.stock.peer is not None)}
         peers = {name: peer for name, peer in ours.items() if peer}
         up = await asyncio.gather(*(adhoc.answers(*adhoc.host_port(peer)) for peer in peers.values()))
-        return [*(adhoc.Route(("--peer", peer, "--login-id", target.id), f"{name} over the tailnet", name) for (name, peer), reached in zip(peers.items(), up, strict=True) if reached),
+        saying = [] if isinstance(phones, str) else prompts.saying(target.id, phones)
+        if (twice := prompts.ambiguous(target.id, saying)) is not None:
+            raise DeskRefused(f"{target.id} was not dialed: {twice}. Rig does not guess between devices; the person on the wrong phone opens RigDesk there "
+                              "so its hello says its own ID, or the operator gives the agent the device's peer address")
+        said = [phone for phone in saying if (address := adhoc.ipv4(phone.get("tailnet", ""))) is not None and address in adhoc.TAILNET]
+        return [*(adhoc.Route(("--peer", f"{phone.get('tailnet')}:{adhoc.DIRECT_PORT}", "--login-id", target.id),
+                              f"phone {phone['name']} over the tailnet, at the address its Rig Assistant says", phone=phone["name"]) for phone in said),
+                *(adhoc.Route(("--peer", peer, "--login-id", target.id), f"{name} over the tailnet", name) for (name, peer), reached in zip(peers.items(), up, strict=True) if reached),
                 adhoc.Route(("--id", target.id, "--id-server", adhoc.PUBLIC_HOST, "--key-file", str(key_file)), f"RustDesk's public server {adhoc.PUBLIC_HOST}")
                 if settings.connect_server is None else
                 adhoc.Route(("--id", target.id, "--id-server", settings.connect_server.host, "--key-file", str(key_file)), f"the ID server {settings.connect_server.host}")]
 
-    @staticmethod
-    def _invite_route(target: adhoc.Target, settings: RigdeskSettings, busy: dict[str, str]) -> adhoc.Route:
-        """The one address an invite goes to: the entry declaring the link's ID, whose node the tailnet vouches for. A link can name any ID, so no other PC
-        is connected to at all, and without such an entry nothing is."""
-        named = {name: pc.stock.peer for name, pc in settings.pcs.items() if pc.stock is not None and pc.stock.peer is not None and pc.stock.login_id == target.id}
-        if len(named) != 1:
-            found = f"{', '.join(sorted(named))} all declare it, so which device it is cannot be told" if named else "no entry declares it"
-            raise DeskRefused(f"{target.id} was not dialed: an invite is redeemed only through the entry in Rig's settings that declares the device's RustDesk ID, and {found}. "
-                              f"The operator sets stock.login_id to {target.id} on that device's entry under plugins.rigdesk.pcs, beside its stock.peer; "
-                              "an invite still open stays open until it lapses")
-        name, peer = next(iter(named.items()))
-        if name in busy:
-            raise DeskRefused(f"{busy[name]} holds {name} now, so its invite was not redeemed; an invite still open stays open until it lapses")
-        assert peer is not None
-        return adhoc.Route(("--peer", peer, "--login-id", target.id), f"{name} over the tailnet", name)
+    async def _invite_route(self, target: adhoc.Target, settings: RigdeskSettings, busy: dict[str, str]) -> adhoc.Route:
+        """The one address an invite goes to, on the tailnet, which vouches for who is there: the settings entry that is the device with the link's ID
+        (prompts.entry_id: its login_id, or the phone at its peer saying this ID), else the tailnet address the phone saying this ID gives in its Rig
+        Assistant hello, whose socket only the tailnet reaches. A link can name any ID, so no other PC is connected to at all, and with neither,
+        nothing is."""
+        stocks = {name: pc.stock for name, pc in settings.pcs.items() if pc.stock is not None and pc.stock.peer is not None}
+        devices, phones = await self.devices_of(target.id, stocks)
+        said = [] if isinstance(phones, str) else prompts.saying(target.id, phones)
+        twice = (f"entries {', '.join(devices)} all are it, so which device it is cannot be told" if len(devices) > 1 else
+                 prompts.ambiguous(target.id, said))
+        if twice is not None:
+            raise DeskRefused(f"{target.id} was not dialed: {twice}, and Rig does not guess between devices; an invite still open stays open until it lapses")
+        if devices:
+            device = devices[0]
+            stock = stocks[device]
+            assert stock.peer is not None
+            if device in busy:
+                raise DeskRefused(f"{busy[device]} holds {device} now, so its invite was not redeemed; an invite still open stays open until it lapses")
+            return adhoc.Route(("--peer", stock.peer, "--login-id", target.id), f"{device} over the tailnet", device)
+        addresses = {phone.get("tailnet", "") for phone in said} - {""}
+        address = adhoc.ipv4(next(iter(addresses))) if len(addresses) == 1 else None
+        if address is None or address not in adhoc.TAILNET:
+            found = (f"Rig Assistant's phones could not be read ({phones})" if isinstance(phones, str) else
+                     f"phones {', '.join(sorted(phone['name'] for phone in said))} say it, at no one tailnet address" if said else
+                     "no phone in Rig Assistant says it")
+            raise DeskRefused(f"{target.id} was not dialed: an invite is redeemed only at a tailnet address Rig knows is that device, from the phone's own "
+                              f"Rig Assistant hello or a settings entry naming its ID, and {found}. Open RigDesk on the device while it reaches Rig, so its hello "
+                              "says its ID; an invite still open stays open until it lapses")
+        name = said[0]["name"]
+        return adhoc.Route(("--peer", f"{address}:{adhoc.DIRECT_PORT}", "--login-id", target.id), f"phone {name} over the tailnet", phone=name)
 
     def _refuse_if_invited(self, pc: str) -> None:
         """The device shows one agent, the invite's, and its End reaches only that one, so its settings entry takes nobody else while the invite's session lives."""
@@ -1988,16 +2083,18 @@ class Desks:
     def _invite_refusal(target: adhoc.Target, route: adhoc.Route, said: adhoc.Outcome) -> str:
         if said != ("refused", adhoc.NOT_THIS_PC):
             return adhoc.refusal(target, route, said)
-        return (f"{route.rigdesk} did not show it holds this invite as {target.id}, so nothing of the invite was sent there: the invite may have lapsed, been used or been revoked, "
-                f"the device may run a RigDesk too old to show it, or stock.login_id on {route.rigdesk} may name another device")
+        return (f"{route.ours} did not show it holds this invite as {target.id}, so nothing of the invite was sent there: the invite may have lapsed, been used or been revoked, "
+                f"or the device may run a RigDesk too old to show it")
 
     async def connect(self, given_id: str, password: str, agent: str, graph: str, node: str, title: str, approved: bool = False) -> tuple[Held, str]:
-        """Joins a PC by its RustDesk ID and a password, with no settings entry: our RigDesk PCs that answer are tried first over the tailnet
-        under that ID (one that is not it says so before it looks at the password), then the public ID server, or the server the ID names.
+        """Joins a PC by its RustDesk ID and a password, with no settings entry: the phone saying that ID in Rig Assistant and our RigDesk PCs that
+        answer are tried first over the tailnet under that ID (one that is not it says so before it looks at the password), then the public ID
+        server, or the server the ID names. The operator's Always allow for this agent and ID (grant_id) stands for their approval.
         The session is this agent's until it leaves or the PC ends it."""
         target = adhoc.target_of(given_id)
         if isinstance(target, str):
             raise DeskRefused(target)
+        approved = approved or self.id_granted(target.id, agent, graph)
         mine = self.held_by(agent, graph)
         if mine is not None:
             raise DeskRefused(f"you already own the session on {mine.pc}; desk/leave it before connecting to another")
@@ -2066,15 +2163,112 @@ class Desks:
         if asked is not None and asked.expiry is not None:
             asked.expiry.cancel()
 
-    async def connect_approved(self, ask: str, agent: str, graph: str, node: str, title: str) -> tuple[Held, str]:
-        """The operator's Accept: the asked desk/connect dials out now, with the password held for it."""
+    async def granted_password(self, given_id: str, agent: str, graph: str) -> str | None:
+        """The password kept with the operator's Always allow for this agent and ID, for a desk/connect that gives none; None with no such grant."""
+        target = adhoc.target_of(given_id)
+        if isinstance(target, str) or not self.id_granted(target.id, agent, graph):
+            return None
+        return await self._granted_password(target.id)
+
+    async def connect_approved(self, ask: str, agent: str, graph: str, node: str, title: str, always: bool = False) -> tuple[Held, str]:
+        """The operator's Accept: the asked desk/connect dials out now, with the password held for it. Always allow keeps that password and lets this
+        agent desk/connect to the ID again with no ask, once this join succeeds."""
         asked = self._asked.pop(ask, None)
         if asked is None:
             raise DeskRefused(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as the request went unanswered for {CONNECT_ASK_S // 60} "
                               "minutes or Rig restarted. The agent can desk/connect again.")
         if asked.expiry is not None:
             asked.expiry.cancel()
-        return await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
+        joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
+        target = adhoc.target_of(asked.target)
+        if always and not isinstance(target, str):
+            await self.grant_id(target.id, f"agent:{agent}", asked.password)
+        return joined
+
+    # --- desk/connect by ID alone: the knock-once bridges knocks.py drives ---
+
+    async def knock_begin(self, given_id: str, agent: str, graph: str) -> tuple[adhoc.Target, str, AdHoc]:
+        """Holds the ID's ad-hoc name for a desk/connect by ID alone, as connect does, before anything is dialed."""
+        target = adhoc.target_of(given_id)
+        if isinstance(target, str):
+            raise DeskRefused(target)
+        mine = self.held_by(agent, graph)
+        if mine is not None:
+            raise DeskRefused(f"you already own the session on {mine.pc}; desk/leave it before connecting to another")
+        name = f"id-{target.id}"
+        settings = await asyncio.to_thread(self.host.settings, RigdeskSettings)
+        if name in self._pcs or name in self._adhoc or name in settings.pcs:
+            other = self._sessions.get(name)
+            asking = next((each for each in self.knocks.values() if each.name == name), None)
+            raise DeskRefused(f"{asking.title} is asking to join {target.id} now" if asking is not None and other is None else
+                              f"{other.title if other is not None else 'another agent'} holds {target.id} now" if name not in settings.pcs
+                              else f"{name} is set up in Rig's settings: desk/request or desk/join reaches it")
+        kept = self._adhoc[name] = AdHoc(target.id, words="knocking")
+        return target, name, kept
+
+    async def knock_routes(self, target: adhoc.Target, kept: AdHoc, agent: str) -> tuple[list[adhoc.Route], list[prompts.LinkedPhone] | str]:
+        """Where a knock goes, in order (_adhoc_routes), and the phones read for it; the bridge's token and the ID server's key are kept for its bridges."""
+        settings = await asyncio.to_thread(self.host.settings, RigdeskSettings)
+        secret = f"adhoc-{target.id}"
+        token_file = Path(await self._keep_secret(secret, "token", secrets.token_urlsafe(32))).expanduser()
+        server = settings.connect_server
+        key_file = Path(await self._keep_secret(secret, "key", target.key or (server.key if server is not None else adhoc.PUBLIC_KEY))).expanduser()
+        kept.files = (token_file, key_file)
+        busy = {pc for pc, held in self._sessions.items() if pc in settings.pcs and held.agent != agent}
+        phones = await self.phones()
+        return await self._adhoc_routes(target, settings, key_file, busy, phones), phones
+
+    async def knock_bridge(self, name: str, kept: AdHoc, target: adhoc.Target, route: adhoc.Route) -> PcLink | str:
+        """A knock-once rigdesk-bridge on route (no password: it dials nothing until POST /offer knocks), up as one of Rig's PC links; or why it is not."""
+        settings = await asyncio.to_thread(self.host.settings, RigdeskSettings)
+        token_file = kept.files[0]
+        bridge = str(Path(settings.bridge_bin).expanduser()) if "/" in settings.bridge_bin else settings.bridge_bin
+        taken = ({urlsplit(pc.url).port for pc in settings.pcs.values()} | {urlsplit(link.spec.url).port for link in self._pcs.values()}
+                 | {each.port for each in self._adhoc.values()})
+        port = kept.port = self._first_free(taken)
+        log = await asyncio.to_thread(self._remote_log, name)
+        env = {**os.environ, PAIR_KEY_ENV: str((SECRETS / PAIR_KEY).expanduser())}
+        try:
+            process = await asyncio.create_subprocess_exec(bridge, *route.argv, "--token-file", str(token_file), "--port", str(port), "--once",
+                                                           "--journal", str(self._dir / f"bridge-{name}.journal"), stdin=asyncio.subprocess.DEVNULL,
+                                                           stdout=asyncio.subprocess.PIPE, stderr=log, start_new_session=True, env=env)
+        except OSError as failed:
+            return f"rigdesk-bridge could not start ({bridge}): {failed}"
+        finally:
+            log.close()
+        why = await adhoc.listening(process)
+        if why is not None:
+            await self._stopped(process)
+            return why
+        kept.process = process
+        link = self._adhoc_link(name, route, target, port, token_file, None)
+        for _ in range(50):
+            if link.state == "up":
+                break
+            await asyncio.sleep(0.2)
+        return link
+
+    async def knock_dropped(self, name: str, kept: AdHoc) -> None:
+        """The knock-once bridge on a route that was not the device goes; the ID's name stays held for the next route."""
+        if kept.process is not None:
+            await self._stopped(kept.process)
+            kept.process = None
+        link = self._pcs.pop(name, None)
+        if link is not None and link.task is not None:
+            link.task.cancel()
+
+    async def knock_joined(self, name: str, kept: AdHoc, target: adhoc.Target, route: adhoc.Route, agent: str, graph: str, node: str, title: str,
+                           ask: str) -> tuple[Held, str]:
+        """The device let the knock in: the session on the connection it allowed is claimed for the agent, and the bridge watched until it ends."""
+        assert kept.process is not None
+        kept.words = route.words
+        await self.log_in(name, {"agent": {"id": agent, "title": title, "graph": graph}, "ask": ask})
+        kept.watch = TASKS.spawn(f"rigdesk-adhoc-{name}", self._adhoc_watch(name, kept.process))
+        return await self._adhoc_claim(name, self._link(name), target, agent, graph, node, title, route.words)
+
+    async def knock_ended(self, name: str) -> None:
+        """A knock that joined nobody: its bridge and files go, and the ID's name is free again."""
+        await self._adhoc_closed(name, None)
 
     async def _connect_lapsed(self, ask: str, seat: SeatId) -> None:
         await asyncio.sleep(CONNECT_ASK_S)
@@ -2128,13 +2322,14 @@ class Desks:
         key_file = Path(await self._keep_secret(secret, "key", target.key or (server.key if server is not None else adhoc.PUBLIC_KEY))).expanduser()
         kept.files = (password_file, token_file, key_file)
         busy = {pc: held.title for pc, held in self._sessions.items() if pc in settings.pcs and held.agent != agent}
-        routes = [self._invite_route(target, settings, busy)] if isinstance(password, Invited) else await self._adhoc_routes(target, settings, key_file, set(busy))
+        routes = ([await self._invite_route(target, settings, busy)] if isinstance(password, Invited)
+                  else await self._adhoc_routes(target, settings, key_file, set(busy), await self.phones()))
         if isinstance(password, Invited):
             kept.device = routes[0].rigdesk
         # Only our own PCs are dialed unasked; any other waits for the operator's approval, and once given, ours are not tried again.
-        outside = [] if approved else [route for route in routes if route.rigdesk is None]
+        outside = [] if approved else [route for route in routes if route.ours is None]
         if not isinstance(password, Invited):
-            routes = [route for route in routes if (route.rigdesk is None) == approved]
+            routes = [route for route in routes if (route.ours is None) == approved]
         unasked = "".join(f"; {pc} was not tried, as {holder} holds it" for pc, holder in sorted(busy.items()))
         bridge = str(Path(settings.bridge_bin).expanduser()) if "/" in settings.bridge_bin else settings.bridge_bin
         tried: list[str] = []
@@ -2161,8 +2356,8 @@ class Desks:
             kept.process = None
             if isinstance(password, Invited):
                 raise DeskRefused(self._invite_refusal(target, route, said))
-            if route.rigdesk is not None and (said[0] == "failed" or said[1] == adhoc.NOT_THIS_PC):
-                tried.append(route.rigdesk)
+            if route.ours is not None and (said[0] == "failed" or said[1] == adhoc.NOT_THIS_PC):
+                tried.append(route.ours)
                 continue
             raise DeskRefused(adhoc.refusal(target, route, said) + (f" (it is not {', '.join(tried)} either)" if tried else "") + unasked)
         else:
@@ -2171,11 +2366,20 @@ class Desks:
             raise DeskRefused(f"{target.id} could not be reached")
         assert kept.process is not None
         kept_password = None if isinstance(password, Invited) else str(password_file)
-        stock = StockRemote(peer=route.argv[1], password_file=kept_password) if route.argv[0] == "--peer" else StockRemote(id=target.id, password_file=kept_password)
+        link = self._adhoc_link(name, route, target, port, token_file, kept_password)
+        kept.watch = TASKS.spawn(f"rigdesk-adhoc-{name}", self._adhoc_watch(name, kept.process))
+        return await self._adhoc_claim(name, link, target, agent, graph, node, title, kept.words)
+
+    def _adhoc_link(self, name: str, route: adhoc.Route, target: adhoc.Target, port: int, token_file: Path, password_file: str | None) -> PcLink:
+        """An ad-hoc bridge's agent API as one of Rig's PC links, watched as any PC's is, so its events (the knock's answer among them) reach Rig."""
+        stock = StockRemote(peer=route.argv[1], password_file=password_file) if route.argv[0] == "--peer" else StockRemote(id=target.id, password_file=password_file)
         link = self._pcs[name] = PcLink(name, DeskPc(url=f"http://127.0.0.1:{port}", token_file=str(token_file), stock=stock, mcp=False))
         link.task = TASKS.spawn(f"rigdesk-{name}", self._held(link))
-        kept.watch = TASKS.spawn(f"rigdesk-adhoc-{name}", self._adhoc_watch(name, kept.process))
         self._linked(link)
+        return link
+
+    async def _adhoc_claim(self, name: str, link: PcLink, target: adhoc.Target, agent: str, graph: str, node: str, title: str, words: str) -> tuple[Held, str]:
+        """The ad-hoc bridge's one session claimed for the agent, once the bridge is logged in: through a share link it mints, as a person would."""
         for _ in range(50):
             if link.state == "up":
                 break
@@ -2195,8 +2399,8 @@ class Desks:
         self._ended_why.pop((agent, graph), None)
         link.standing = claimed.get("standing")
         await asyncio.to_thread(self._write_state)
-        _LOG.info("rigdesk_adhoc_joined", f"RigDesk {name}: {title} joined RustDesk ID {target.id} through {kept.words}", pc=name)
-        return held, kept.words
+        _LOG.info("rigdesk_adhoc_joined", f"RigDesk {name}: {title} joined RustDesk ID {target.id} through {words}", pc=name)
+        return held, words
 
     async def _adhoc_watch(self, name: str, process: asyncio.subprocess.Process) -> None:
         try:

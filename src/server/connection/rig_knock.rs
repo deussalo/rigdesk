@@ -80,6 +80,18 @@ impl Connection {
             }
             hbb_common::log::info!("Rig agent {} knocked for {ask}, which no Accept here stands for: the person is asked", proved.agent_id);
         }
+        if let rig_knock::Vouch::RigAccepted(ask) = proved.vouch.clone() {
+            rig_knock::mark_proved(self.inner.id, &proved.name);
+            if let Err(why) = rig_knock::admits_rig_accepted(&proved.vouch, sharing()) {
+                hbb_common::log::info!("Rig agent {} knocked on the operator's Accept in Rig for {ask}, but {why}", proved.agent_id);
+                return self.refuse_rig_knock(why).await;
+            }
+            if !rig_knock::reserve(self.inner.id, rig_knock::JoinedBy::InRig) {
+                return self.refuse_rig_knock("another Rig agent is in on this phone").await;
+            }
+            hbb_common::log::info!("Rig agent {} joins on the operator's Accept in Rig for {ask}, with no tap as sharing runs", proved.agent_id);
+            return self.rig_knock_in(proved).await;
+        }
         if proved.vouch == rig_knock::Vouch::Assigned {
             let here = rig_knock::NoTapHere {
                 setting_on: hbb_common::config::LocalConfig::get_option(rig_knock::ASSIGNED_NO_TAP) == "Y",
@@ -89,7 +101,10 @@ impl Connection {
             let admitted = rig_knock::admits_assigned(&proved.vouch, here)
                 .and_then(|()| rig_knock::reserve(self.inner.id, rig_knock::JoinedBy::Assigned).then_some(()).ok_or("another Rig agent is in"));
             match admitted {
-                Ok(()) => return self.rig_knock_assigned(proved).await,
+                Ok(()) => {
+                    hbb_common::log::info!("Rig agent {} joins as assigned this phone, with no tap as the person's setting allows", proved.agent_id);
+                    return self.rig_knock_in(proved).await;
+                }
                 Err(why) => hbb_common::log::info!("Rig agent {} knocked as assigned this phone, but {why}: the person is asked", proved.agent_id),
             }
         }
@@ -101,11 +116,10 @@ impl Connection {
         true
     }
 
-    /// The operator assigned this phone to the agent, and the person's own setting lets such an agent in with no tap while
-    /// sharing runs: in, as the person is then told, and never around a 2FA requirement.
-    /// Its Rig agent slot is reserved already (`rig_knock::reserve`), and goes if the login does not get in.
-    async fn rig_knock_assigned(&mut self, proved: rig_knock::Proved) -> bool {
-        hbb_common::log::info!("Rig agent {} joins as assigned this phone, with no tap as the person's setting allows", proved.agent_id);
+    /// A knock let in with no tap while sharing runs: the operator assigned this phone to the agent and the person's own
+    /// setting allows it, or the operator accepted it in Rig. In, as the person is then told, and never around a 2FA
+    /// requirement. Its Rig agent slot is reserved already (`rig_knock::reserve`), and goes if the login does not get in.
+    async fn rig_knock_in(&mut self, proved: rig_knock::Proved) -> bool {
         self.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
         let kept = self.send_logon_response_and_keep_alive().await;
         if !self.authorized {

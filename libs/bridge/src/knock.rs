@@ -74,7 +74,8 @@ struct Proof {
     agent_id: String,
     agent_title: String,
     /// What Rig vouches for: the ask the person accepted on Rig Assistant's notification, so the phone admits this knock
-    /// alone; the operator's assignment, for an assigned agent's desk/join; or nothing, to ask the person.
+    /// alone; the ask the operator accepted in Rig, for a desk/connect by ID; the operator's assignment, for an assigned
+    /// agent's desk/join; or nothing, to ask the person.
     vouch: Vouch,
 }
 
@@ -82,7 +83,7 @@ struct Proof {
 /// agent it is for and what Rig vouches for. A knock carries it, and so does a password login, which the phone then names.
 pub(crate) fn signed(key: &sign::SecretKey, agent_id: &str, agent_title: &str, vouch: &Vouch, device: &str, hash: &Hash, dialer: IpAddr) -> RigKnock {
     let login = rig_knock::Login { device, salt: &hash.salt, challenge: &hash.challenge, nonce: &hash.rig_knock_nonce, dialer };
-    let (ask, assigned) = vouch.fields();
+    let (ask, assigned, rig_accepted) = vouch.fields();
     RigKnock {
         signature: sign::sign_detached(&login.message(agent_id, agent_title, vouch), key).to_bytes().to_vec().into(),
         agent_id: agent_id.to_owned(),
@@ -90,6 +91,7 @@ pub(crate) fn signed(key: &sign::SecretKey, agent_id: &str, agent_title: &str, v
         dialer: dialer.to_string(),
         ask,
         assigned,
+        rig_accepted,
         ..Default::default()
     }
 }
@@ -139,10 +141,11 @@ impl Switch for Knocker {
         let (link, shared, taken) = (self.link.clone(), self.shared.clone(), self.allowed.clone());
         let name = format!("{} (Rig agent)", offer.owner.title);
         let ask = offer.ask.clone();
-        let vouch = match (offer.accepted, offer.assigned) {
-            (true, _) => Vouch::Accepted(offer.ask.clone()),
-            (false, true) => Vouch::Assigned,
-            (false, false) => Vouch::Nothing,
+        let vouch = match (offer.accepted, offer.assigned, offer.rig_accepted) {
+            (true, _, _) => Vouch::Accepted(offer.ask.clone()),
+            (false, true, _) => Vouch::Assigned,
+            (false, false, true) => Vouch::RigAccepted(offer.ask.clone()),
+            (false, false, false) => Vouch::Nothing,
         };
         let proof = self.pair_key.clone().map(|key_file| Proof { key_file, agent_id: offer.owner.agent_id.clone(), agent_title: offer.owner.title.clone(), vouch });
         let task = self.runtime.spawn(async move {
@@ -397,7 +400,15 @@ mod tests {
         let signed = rig_knock::Login { device: &login.username, salt: "s", challenge: "c", nonce: b"nonce", dialer };
         assert!(sign::verify_detached(&signature, &signed.message("agent_a", "Builder", &Vouch::Accepted("desk_1".into())), &public), "the accepted ask is signed in");
         assert!(!sign::verify_detached(&signature, &signed.message("agent_a", "Builder", &Vouch::Nothing), &public));
-        let proof = accepted;
+        let in_rig = Proof { vouch: Vouch::RigAccepted("desk_1".into()), ..accepted };
+        let (login, dialer) = login_after_greeting(greeting.clone(), Some(&in_rig)).await;
+        let knocked = login.rig_knock.clone().into_option().unwrap();
+        assert!(knocked.rig_accepted && !knocked.assigned && knocked.ask == "desk_1", "the operator's Accept in Rig names its ask");
+        let signature = sign::Signature::from_bytes(&knocked.signature).unwrap();
+        let signed = rig_knock::Login { device: &login.username, salt: "s", challenge: "c", nonce: b"nonce", dialer };
+        assert!(sign::verify_detached(&signature, &signed.message("agent_a", "Builder", &Vouch::RigAccepted("desk_1".into())), &public));
+        assert!(!sign::verify_detached(&signature, &signed.message("agent_a", "Builder", &Vouch::Accepted("desk_1".into())), &public), "it is no person's tap");
+        let proof = in_rig;
 
         let stock = Hash { rig_knock_nonce: Default::default(), ..greeting.clone() };
         assert!(login_after_greeting(stock, Some(&proof)).await.0.rig_knock.is_none(), "a stock PC asks for no proof");

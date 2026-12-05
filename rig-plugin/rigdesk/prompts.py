@@ -11,8 +11,9 @@ once, and if the PC refuses it, or none is kept, the prompt stays up and the age
 joins the agent over the connection they allowed; their Dismiss, or a prompt that lapses, is told too.
 
 One tap: a phone Rig Assistant links to is asked through that link instead, as one notification that shows with RigDesk's screen sharing
-off. The link is derived, never set: the phone's hello to Rig Assistant names the RustDesk ID its RigDesk shows, and the stock entry whose
-login_id is that ID is that phone. Its Accept starts sharing and the phone says ready, with the ask and nonce; only then is the bridge sent the
+off. The link is derived and needs no settings: the phone's hello to Rig Assistant names the RustDesk ID its RigDesk shows and its own tailnet
+address, and the stock entry whose peer is that address, or whose id is that ID, is that phone (a login_id on the entry names the ID outright).
+A desk/connect by ID alone links by the ID itself (knocks.py). Its Accept starts sharing and the phone says ready, with the ask and nonce; only then is the bridge sent the
 offer, marked accepted, so its knock names the ask under Rig's signature and the phone lets it in on that Accept with no second Allow. With
 the phone's link down the bridge's knock asks instead, and the agent and Rig's log are told why.
 
@@ -69,6 +70,8 @@ class LinkedPhone(TypedDict):
     name: str
     rustdesk_id: str
     up: bool
+    # The phone's own tailnet address, as its hello said, or empty; absent from a rig-assistant that predates it.
+    tailnet: NotRequired[str]
     # The phone's person lets an agent assigned it in Rig join with no tap while sharing runs; absent from a rig-assistant that predates it.
     assigned_no_tap: NotRequired[bool]
 
@@ -107,15 +110,40 @@ class OneTap:
     no_tap: bool = False
 
 
-def one_tap_of(peer: str | None, login_id: str | None, phones: list[LinkedPhone] | str) -> OneTap:
-    """The one-tap link of a stock entry, from Rig Assistant's phones, or why they could not be read."""
-    if peer is None:
-        return OneTap("no_link_match", None, "it is reached through the ID server; one tap needs a phone on the tailnet (peer)")
-    if login_id is None:
-        return OneTap("no_link_match", None, "its entry names no login_id, the RustDesk ID that links it to a phone in Rig Assistant")
+def entry_id(login_id: str | None, stock_id: str | None, peer_addresses: list[str], phones: list[LinkedPhone] | str) -> str | None:
+    """The RustDesk ID a stock entry is, with no setting needed: the ID its login_id or id names; else the ID the phone at the entry's tailnet
+    address says in its hello, where exactly one phone says that address. None when nothing says it."""
+    if login_id is not None or stock_id is not None:
+        return login_id or stock_id
+    if isinstance(phones, str) or not peer_addresses:
+        return None
+    ids = {phone["rustdesk_id"] for phone in phones if phone.get("tailnet") and phone.get("tailnet") in peer_addresses and phone["rustdesk_id"]}
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def saying(rustdesk_id: str, phones: list[LinkedPhone]) -> list[LinkedPhone]:
+    """The phones whose hello says this RustDesk ID."""
+    return [phone for phone in phones if phone["rustdesk_id"] == rustdesk_id]
+
+
+def ambiguous(rustdesk_id: str, said: list[LinkedPhone]) -> str | None:
+    """Why the phones saying one RustDesk ID tell no one device, when two or more phones say it; Rig then links none of them and does not guess."""
+    names = sorted({phone["name"] for phone in said})
+    if len(names) < 2:
+        return None
+    return f"phones {', '.join(names[:-1])} and {names[-1]} all say RustDesk ID {rustdesk_id}, so which device it is cannot be told"
+
+
+def one_tap_of(rustdesk_id: str | None, phones: list[LinkedPhone] | str) -> OneTap:
+    """The one-tap link of a device by its RustDesk ID, from Rig Assistant's phones, or why they could not be read: the one phone whose hello says the ID."""
     if isinstance(phones, str):
         return OneTap("no_link_match", None, f"Rig Assistant's phones could not be read: {phones}")
-    said = sorted((phone for phone in phones if phone["rustdesk_id"] == login_id), key=lambda phone: not phone["up"])
+    if rustdesk_id is None:
+        return OneTap("no_link_match", None, "no phone in Rig Assistant says it is at this entry's tailnet address, and the entry names no RustDesk ID (id or login_id)")
+    login_id = rustdesk_id
+    said = sorted(saying(login_id, phones), key=lambda phone: not phone["up"])
+    if (twice := ambiguous(login_id, said)) is not None:
+        return OneTap("no_link_match", None, f"{twice}; Rig links none of them")
     if not said:
         return OneTap("no_link_match", None, f"no phone in Rig Assistant says RustDesk ID {login_id}")
     phone = said[0]
@@ -358,8 +386,11 @@ async def _one_tap(desks: Desks, prompt: Prompt, phone: str) -> str:
 async def phone_said(host: PluginHost, said: PhoneJoinSaid) -> str:
     """rig-assistant passes on what a phone said of a one-tap request: it counts only for that request's prompt, from the phone it was shown on,
     with its nonce, while the prompt waits for it."""
+    from . import knocks
     from .desks import Desks  # noqa: PLC0415 (desks imports this module)
     desks = host.live(Desks)
+    if said["ask"] in desks.knocks:
+        return knocks.phone_said(desks, said)
     prompt = desks.prompts.get(said["ask"])
     waiting = None if prompt is None else prompt.phone_said
     if (prompt is None or waiting is None or waiting.done() or prompt.phone != said["phone"]
