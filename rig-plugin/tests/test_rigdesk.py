@@ -650,7 +650,7 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
     import os
     import stat
     from rigdesk import adhoc, desks as desks_module
-    from rigdesk.desks import ConnectAsk, DeskRefused, PasswordGone, RigdeskSettings
+    from rigdesk.desks import ConnectAsk, DeskRefused, NotLoggedIn, PasswordGone, RigdeskSettings
 
     async def run() -> None:
         with tempfile.TemporaryDirectory() as state:
@@ -677,8 +677,9 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
                 desks.connect_asked("desk-1", "105 517 719", "hunter2-secret", "a1", SeatId(GraphName("g"), NodeId("n")), ("p", {"ask": "desk-1"}))
                 try:
                     await desks.connect_approved("desk-1", "a1", "g", "n", "A")
-                except DeskRefused as refused:
+                except NotLoggedIn as refused:
                     said = str(refused)
+                    assert refused.password == "refused", refused.password
                 else:
                     raise AssertionError("a refused login joined")
                 try:
@@ -2242,6 +2243,48 @@ def test_an_idle_session_the_pc_cannot_be_told_to_end_stays_and_its_agent_is_not
                 assert desks.ended_why("a1", "g") is None, desks.ended_why("a1", "g")
             finally:
                 await desks._http.close()
+
+    asyncio.run(run())
+
+
+
+def test_an_accept_whose_login_is_refused_ends_the_connect_request_and_one_whose_pc_is_unreached_leaves_it_open() -> None:
+    import rigdesk
+    from core.sdk.attention import ThenSpent
+    from core.sdk.model import Refused
+    from rigdesk.desks import NotLoggedIn
+
+    async def run() -> None:
+        dropped: list[str] = []
+        failures: list[Exception] = [NotLoggedIn("105517719, reached through RustDesk's public server, refused the login: Wrong Password", "refused"),
+                                     DeskRefused("105517719 could not be reached through RustDesk's public server: no PC with the ID has registered")]
+
+        class Fake:
+            def connect_dropped(self, ask: str) -> None:
+                dropped.append(ask)
+
+            async def connect_approved(self, *_args: object) -> object:
+                raise failures.pop(0)
+
+        async def identity(_seat: SeatId) -> SimpleNamespace:
+            return SimpleNamespace(agent="a1", label="A")
+
+        async def closed(_seats: object) -> dict:
+            return {}
+        host = SimpleNamespace(live=lambda _kind: Fake(), roster=SimpleNamespace(identity=identity, closed=closed))
+        asked = {"graph": "g", "node": "n", "op_id": "desk-1", "given": {"agent": "a1", "graph": "g", "id": "105517719", "ask": "desk-1"}, "choice": "accept"}
+        try:
+            await rigdesk._connect_confirmed(host, asked)  # type: ignore[arg-type]
+        except ThenSpent as spent:
+            assert "Wrong Password" in spent.rendered and dropped == ["desk-1"], (spent.rendered, dropped)
+        else:
+            raise AssertionError("a refused login did not end the request")
+        try:
+            await rigdesk._connect_confirmed(host, asked)  # type: ignore[arg-type]
+        except ThenSpent:
+            raise AssertionError("an unreached PC ended the request") from None
+        except Refused as passing:
+            assert "no PC with the ID has registered" in passing.rendered and dropped == ["desk-1"], (passing.rendered, dropped)
 
     asyncio.run(run())
 

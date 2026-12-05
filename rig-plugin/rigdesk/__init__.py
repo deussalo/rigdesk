@@ -286,6 +286,12 @@ async def _connect_confirmed(host: PluginHost, asked: Confirmed) -> str:
         held, reached = await desks.connect_approved(given["ask"], given["agent"], given["graph"], seat.node, identity.label)
     except PasswordGone as gone:
         raise ThenSpent(REFUSED, f"{gone}") from gone
+    except NotLoggedIn as unlogged:
+        if unlogged.password != "refused":
+            raise Refused(REFUSED, f"{unlogged}") from unlogged
+        # A login the PC refused does not take on a redial with the same password: the request ends, and the password goes with it.
+        desks.connect_dropped(given["ask"])
+        raise ThenSpent(REFUSED, f"{unlogged}; the agent can desk/connect again with the right password") from unlogged
     except DeskRefused as refused:
         raise Refused(REFUSED, f"{refused}") from refused
     except (aiohttp.ClientError, TimeoutError, OSError) as failed:

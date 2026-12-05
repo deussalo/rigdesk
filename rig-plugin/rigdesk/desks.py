@@ -2173,7 +2173,8 @@ class Desks:
             if route.rigdesk is not None and (said[0] == "failed" or said[1] == adhoc.NOT_THIS_PC):
                 tried.append(route.rigdesk)
                 continue
-            raise DeskRefused(adhoc.refusal(target, route, said) + (f" (it is not {', '.join(tried)} either)" if tried else "") + unasked)
+            words = adhoc.refusal(target, route, said) + (f" (it is not {', '.join(tried)} either)" if tried else "") + unasked
+            raise NotLoggedIn(words, "refused") if said[0] == "refused" else DeskRefused(words)
         else:
             if outside:
                 raise ConnectAsk(target.id, outside[0].words, tuple(tried))
