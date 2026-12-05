@@ -30,7 +30,7 @@ import hmac
 import secrets
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import aiohttp
 from pydantic import TypeAdapter
@@ -70,10 +70,10 @@ class LinkedPhone(TypedDict):
     name: str
     rustdesk_id: str
     up: bool
-    # The phone's own tailnet address, as its hello said, or empty; absent from a rig-assistant that predates it.
-    tailnet: NotRequired[str]
-    # The phone's person lets an agent assigned it in Rig join with no tap while sharing runs; absent from a rig-assistant that predates it.
-    assigned_no_tap: NotRequired[bool]
+    # The phone's person lets an agent assigned it in Rig join with no tap while sharing runs.
+    assigned_no_tap: bool
+    # The phone's own tailnet address, as its hello said, or empty.
+    tailnet: str
 
 
 class JoinEnded(TypedDict):

@@ -1660,7 +1660,7 @@ class _Assistant:
         from rigdesk import prompts
 
         async def phones(_host: object, _asked: None) -> list:
-            return [{"name": "moto", "rustdesk_id": MOTO_ID, "up": self.up, "assigned_no_tap": self.no_tap}]
+            return [{"name": "moto", "rustdesk_id": MOTO_ID, "up": self.up, "assigned_no_tap": self.no_tap, "tailnet": ""}]
 
         async def shown(_host: object, asked: dict) -> str:
             if not self.up or self.refusing:
