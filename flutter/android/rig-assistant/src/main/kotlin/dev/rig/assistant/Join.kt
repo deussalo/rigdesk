@@ -38,6 +38,8 @@ object Join {
     private const val TAG = "RigAssistantJoin"
     private const val CHANNEL = "rig-join"
     const val ACTION_ONE_TAP = "dev.rig.assistant.ONE_TAP"
+    /** The link notification's Start RigDesk: the app's one-tap screen with no request, which starts sharing alone. */
+    const val ACTION_START_RIGDESK = "dev.rig.assistant.START_RIGDESK"
     const val EXTRA_ASK = "ask"
     private val open = ConcurrentHashMap<String, JoinRequest>()
     private val endings = CopyOnWriteArrayList<(String) -> Unit>()

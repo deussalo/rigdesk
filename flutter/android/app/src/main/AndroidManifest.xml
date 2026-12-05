@@ -89,7 +89,8 @@
             android:excludeFromRecents="true"
             android:theme="@style/Transparent" />
 
-        <!-- RigDesk one tap: Accept on Rig Assistant's notification (dev.rig.assistant.Join) opens it, from this app alone. -->
+        <!-- RigDesk one tap: Accept on Rig Assistant's join notification (dev.rig.assistant.Join) and Start RigDesk on its link
+             notification open it, from this app alone. -->
         <activity
             android:name=".OneTapActivity"
             android:excludeFromRecents="true"
@@ -98,6 +99,7 @@
             android:theme="@style/Transparent">
             <intent-filter>
                 <action android:name="dev.rig.assistant.ONE_TAP" />
+                <action android:name="dev.rig.assistant.START_RIGDESK" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
