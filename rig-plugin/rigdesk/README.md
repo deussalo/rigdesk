@@ -245,7 +245,7 @@ Known limits against a RigDesk PC:
 * `relay` picks the ID server a bare ID goes through after the tailnet, for both forms of `desk/connect`. `"private"`,
   the default, is our own: `connect_server`, else `id_server`. With neither set, a bare ID goes over the tailnet alone,
   and a device no route reaches is refused with a pointer to `"public"`. `"public"` is RustDesk's public server
-  `rs-ny.rustdesk.com`, used only when the agent asks for it. The card names every route, in order, so the operator
+  (`adhoc.PUBLIC_HOST`), used only when the agent asks for it. The card names every route, in order, so the operator
   sees a public server before anything is dialed through it. The tailnet routes come first either way.
   Trust: the tailnet vouches for a phone's hello, since only the tailnet reaches Rig Assistant's socket and only the
   operator's devices are on it. A false hello misplaces a notification and nothing more. The device dialed still checks

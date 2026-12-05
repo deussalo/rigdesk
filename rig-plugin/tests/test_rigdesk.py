@@ -2734,6 +2734,8 @@ def test_always_allow_keeps_a_grant_per_agent_and_id_that_joins_with_no_ask_unti
 def test_a_bare_id_goes_through_our_id_server_unless_the_agent_asks_for_the_public_one_and_the_card_names_it() -> None:
     """relay "private" (the default) dials our id_server after the tailnet and never RustDesk's public server; relay "public" dials rs-ny, and the
     card says so; with no private ID server, a bare ID that no phone or PC of ours answers to is refused, naming relay "public"."""
+    from rigdesk import adhoc
+
     async def private(knocked: _Knocked) -> None:
         _Phones(_moto()).offer()
         await knocked.connect()
@@ -2746,8 +2748,8 @@ def test_a_bare_id_goes_through_our_id_server_unless_the_agent_asks_for_the_publ
         _Phones(_moto(rustdesk_id="555666777")).offer()
         await knocked.connect("111222333", relay="public")
         await _until(lambda: knocked.offers)
-        assert knocked.bridges == ["RustDesk's public server rs-ny.rustdesk.com"], knocked.bridges
-        assert knocked.card.filed[0]["reason"].rest.startswith("Dialed RustDesk's public server rs-ny.rustdesk.com."), knocked.card.filed[0]
+        assert knocked.bridges == [f"RustDesk's public server {adhoc.PUBLIC_HOST}"], knocked.bridges
+        assert knocked.card.filed[0]["reason"].rest.startswith(f"Dialed RustDesk's public server {adhoc.PUBLIC_HOST}."), knocked.card.filed[0]
     _knocking(public)
 
     async def none(knocked: _Knocked) -> None:
@@ -2779,7 +2781,7 @@ def test_a_connect_with_a_password_asks_to_dial_through_our_id_server_by_default
                 return True
             adhoc.answers = reached  # type: ignore[assignment]
             try:
-                for relay, words in (("private", "our ID server rd.example.com"), ("public", "RustDesk's public server rs-ny.rustdesk.com")):
+                for relay, words in (("private", "our ID server rd.example.com"), ("public", f"RustDesk's public server {adhoc.PUBLIC_HOST}")):
                     try:
                         await desks.connect("105517719", "hunter2-secret", "a1", "g", "n", "A", relay=relay)  # type: ignore[arg-type]
                     except ConnectAsk as asked:
