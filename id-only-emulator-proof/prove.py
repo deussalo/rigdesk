@@ -633,24 +633,26 @@ def main():
         record("J-your-device-row-shows-the-choice-and-opens-the-page", row is not None and "Ask me or a password" in label_of(row) and opened,
                f"row {label_of(row) if row else None!r}; page opened {opened}")
         sh("input keyevent KEYCODE_BACK", check=False)
-    def j_default_once():
-        """A phone on password-only gets Both once, and the Share screen says what it set and what it was."""
+    def j_default_once(stored, name, tag):
+        """A phone that stored `stored` (password-only, or Both from a pinned build) runs Both once this build starts, and the Share screen says so once."""
         conf = conf_dir(); sh(f"am force-stop {PKG}"); time.sleep(2)
         second = next(f for f in sh(f"ls {conf}/*.toml").split() if f.endswith("2.toml"))
         local = second[:-len("2.toml")] + "_local.toml"
         lines = [l for l in sh(f"cat {second}").splitlines() if not l.startswith("approve-mode")]
-        lines = [x for l in lines for x in ([l, "approve-mode = 'password'"] if l.strip() == "[options]" else [l])]
-        if "approve-mode = 'password'" not in lines: lines += ["[options]", "approve-mode = 'password'"]
+        if stored:
+            lines = [x for l in lines for x in ([l, f"approve-mode = '{stored}'"] if l.strip() == "[options]" else [l])]
+            if f"approve-mode = '{stored}'" not in lines: lines += ["[options]", f"approve-mode = '{stored}'"]
         put(second, "\n".join(lines) + "\n")
         put(local, "".join(l + "\n" for l in sh(f"cat {local}").splitlines() if not l.startswith("rig-join-default")))
-        xml = app_shot("j-default-1-card")
+        want = "Who can join is now Both: anyone with your ID can ask, and nothing joins without your tap or your password."
+        xml = app_shot(f"j-default-{tag}-1-card")
         mode = options().get("approve-mode", "")
-        card = "Who can join is now Both" in xml and "With a password" in xml
+        card = want in xml
         tap_label("OK", seconds=5); time.sleep(1)
-        gone = "Who can join is now Both" not in dump()
-        sh(f"am force-stop {PKG}"); time.sleep(2); xml2 = app_shot("j-default-2-after-restart")
-        record("J-default-once-password-only-becomes-both-and-says-so", mode == "" and card and gone and "Who can join is now Both" not in xml2,
-               f"approve-mode after start {mode!r}; card said it {card}; OK dismissed it {gone}; after a restart the card stays gone {'Who can join is now Both' not in xml2}")
+        gone = want not in dump()
+        sh(f"am force-stop {PKG}"); time.sleep(2); xml2 = app_shot(f"j-default-{tag}-2-after-restart")
+        record(name, mode == "" and card and gone and want not in xml2,
+               f"stored {stored!r}; approve-mode after start {mode!r}; card said it {card}; OK dismissed it {gone}; after a restart the card stays gone {want not in xml2}")
 
     step("M-sharing-off", lambda: (fresh_phone(), None if has_join_page() else m_menu("sharing-off")()))
     step("I0-hello", i0_hello)
@@ -662,7 +664,8 @@ def main():
     step("M-sharing-on", lambda: None if has_join_page() else m_menu("sharing-on")() if listening() else record("M-sharing-on", False, "sharing was not on after I5"))
     if has_join_page():
         step("J-page", j_rounds)
-        step("J-default", j_default_once)
+        step("J-default", lambda: j_default_once("password", "J-default-once-password-only-becomes-both-and-says-so", "password"))
+        step("J-default-upgrade", lambda: j_default_once("", "J-default-once-upgraded-both-is-told-once", "upgrade"))
     (out / "stub-frames.json").write_text(json.dumps([{"t": round(t, 2), **{k: v for k, v in f.items() if k != "tools"}} for t, f in stub.frames], indent=1))
     failed = [r["round"] for r in results if not r["ok"]]
     log("RESULT", f"{len(results) - len(failed)}/{len(results)} passed", failed)
