@@ -169,7 +169,7 @@ class IdServer(Shape):
 
 
 class ConnectServer(Shape):
-    model_config = ConfigDict(defer_build=True, json_schema_extra={"description": "The RustDesk ID server desk/connect sends a bare ID to; unset, RustDesk's public server."})
+    model_config = ConfigDict(defer_build=True, json_schema_extra={"description": "The private RustDesk ID server desk/connect sends a bare ID through when it is not id_server."})
     host: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9.:\[\]-]{1,255}$"), Field(description="Where its hbbs listens, as host or host:port (21116 by default); its relay is the one hbbs names.")]
     key: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9+/=]{43,44}$"), Field(description="Its public key (the id_ed25519.pub its PCs were given), base64.")]
 
@@ -202,8 +202,9 @@ class RigdeskSettings(Shape):
     bridge_bin: Annotated[str, Field(description="The rigdesk-bridge program run for each stock PC: a path, or a name on PATH.")] = "rigdesk-bridge"
     id_server: Annotated[IdServer | None, Field(description="Our RustDesk ID server (hbbs, with hbbr beside it), through which stock PCs named by id are reached.")] = None
     health: Annotated[Thresholds, Field(description="Where a RigDesk PC's health figures warn or fault; the PC reports figures and Rig judges them.")] = Thresholds()
-    connect_server: Annotated[ConnectServer | None, Field(description="Where desk/connect sends a bare RustDesk ID that is none of our PCs: an ID server's host and key. "
-                                                                      "Unset, RustDesk's public server; an ID given as ID@host?key=<key> goes to that server instead.")] = None
+    connect_server: Annotated[ConnectServer | None, Field(description="The private ID server desk/connect sends a bare RustDesk ID through, after the tailnet, when it is not id_server. "
+                                                                      "Unset, id_server; with neither, a bare ID goes over the tailnet alone unless the agent asks for relay \"public\". "
+                                                                      "An ID given as ID@host?key=<key> goes to that server instead.")] = None
     operator_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80), Field(
         description="Needed for one-tap: who Rig's agents work for, as a phone's one-tap notification names them: \"Rig agent of <operator_name>\". "
                     "Empty, Rig refuses every join request to a phone Rig Assistant links to (by the entry's login_id), as no prompt may name a guessed operator.")] = ""
@@ -420,6 +421,7 @@ class AskedConnect:
     password: str
     agent: str
     route: tuple[str, dict[str, str]]
+    relay: adhoc.Relay = "private"
     expiry: asyncio.Task[None] | None = None
 
 
@@ -2011,11 +2013,11 @@ class Desks:
         return None if kept is None else {"id": kept.id, "via": kept.words}
 
     @staticmethod
-    async def _adhoc_routes(target: adhoc.Target, settings: RigdeskSettings, key_file: Path, busy: set[str],
-                            phones: list[prompts.LinkedPhone] | str = "") -> list[adhoc.Route]:
+    async def _adhoc_routes(target: adhoc.Target, settings: RigdeskSettings, key_file: Path | None, busy: set[str],
+                            phones: list[prompts.LinkedPhone] | str = "", server: tuple[str, str] | None = None) -> list[adhoc.Route]:
         """The tailnet peer or the ID server the ID names; or, for a bare ID, the phone whose Rig Assistant hello says this ID, at the tailnet address
         it says; then each PC of ours on the tailnet that answers and no other agent holds (a RigDesk PC, or one reached by peer, such as RigDesk on a
-        phone); then the ID server."""
+        phone); then server, the ID server the relay picked (relay_server), if there is one."""
         if target.peer is not None:
             try:
                 address = await adhoc.tailnet_address(target.peer)
@@ -2036,9 +2038,32 @@ class Desks:
         return [*(adhoc.Route(("--peer", f"{phone.get('tailnet')}:{adhoc.DIRECT_PORT}", "--login-id", target.id),
                               f"phone {phone['name']} over the tailnet, at the address its Rig Assistant says", phone=phone["name"]) for phone in said),
                 *(adhoc.Route(("--peer", peer, "--login-id", target.id), f"{name} over the tailnet", name) for (name, peer), reached in zip(peers.items(), up, strict=True) if reached),
-                adhoc.Route(("--id", target.id, "--id-server", adhoc.PUBLIC_HOST, "--key-file", str(key_file)), f"RustDesk's public server {adhoc.PUBLIC_HOST}")
-                if settings.connect_server is None else
-                adhoc.Route(("--id", target.id, "--id-server", settings.connect_server.host, "--key-file", str(key_file)), f"the ID server {settings.connect_server.host}")]
+                *([] if server is None else [adhoc.Route(("--id", target.id, "--id-server", server[0], "--key-file", str(key_file)), server[1])])]
+
+    @staticmethod
+    def relay_server(target: adhoc.Target, settings: RigdeskSettings, relay: adhoc.Relay) -> tuple[str, str, str] | None:
+        """The ID server a bare ID is dialed through after the tailnet, as (host, key, words): RustDesk's public one only for relay "public"; for
+        "private", connect_server, else id_server, else none. An ID naming its own server (ID@host?key=) keeps it."""
+        if target.host is not None:
+            return target.host, target.key or "", f"the ID server {target.host}"
+        if relay == "public":
+            return adhoc.PUBLIC_HOST, adhoc.PUBLIC_KEY, f"RustDesk's public server {adhoc.PUBLIC_HOST}"
+        if settings.connect_server is not None:
+            return settings.connect_server.host, settings.connect_server.key, f"our ID server {settings.connect_server.host}"
+        if settings.id_server is not None:
+            try:
+                key = Path(settings.id_server.key_file).expanduser().read_text().strip()
+            except OSError as unread:
+                raise DeskRefused(f"our ID server's key file {settings.id_server.key_file} could not be read: {unread}") from unread
+            return settings.id_server.host, key, f"our ID server {settings.id_server.host}"
+        return None
+
+    @staticmethod
+    def no_relay(target: adhoc.Target, relay: adhoc.Relay) -> str:
+        """Why a bare ID went over the tailnet alone, for a refusal: no private ID server is set."""
+        return ("" if relay == "public" or target.host is not None else
+                f"; no private ID server is set (plugins.rigdesk id_server or connect_server), so {target.id} was tried over the tailnet alone. "
+                f"desk/connect with relay \"public\" dials through RustDesk's public server {adhoc.PUBLIC_HOST}, if the operator agrees")
 
     async def _invite_route(self, target: adhoc.Target, settings: RigdeskSettings, busy: dict[str, str]) -> adhoc.Route:
         """The one address an invite goes to, on the tailnet, which vouches for who is there: the settings entry that is the device with the link's ID
@@ -2086,10 +2111,11 @@ class Desks:
         return (f"{route.ours} did not show it holds this invite as {target.id}, so nothing of the invite was sent there: the invite may have lapsed, been used or been revoked, "
                 f"or the device may run a RigDesk too old to show it")
 
-    async def connect(self, given_id: str, password: str, agent: str, graph: str, node: str, title: str, approved: bool = False) -> tuple[Held, str]:
+    async def connect(self, given_id: str, password: str, agent: str, graph: str, node: str, title: str, approved: bool = False,
+                      relay: adhoc.Relay = "private") -> tuple[Held, str]:
         """Joins a PC by its RustDesk ID and a password, with no settings entry: the phone saying that ID in Rig Assistant and our RigDesk PCs that
-        answer are tried first over the tailnet under that ID (one that is not it says so before it looks at the password), then the public ID
-        server, or the server the ID names. The operator's Always allow for this agent and ID (grant_id) stands for their approval.
+        answer are tried first over the tailnet under that ID (one that is not it says so before it looks at the password), then the ID server
+        relay picks (relay_server), or the server the ID names. The operator's Always allow for this agent and ID (grant_id) stands for their approval.
         The session is this agent's until it leaves or the PC ends it."""
         target = adhoc.target_of(given_id)
         if isinstance(target, str):
@@ -2106,7 +2132,7 @@ class Desks:
                               else f"{name} is set up in Rig's settings: desk/request or desk/join reaches it")
         kept = self._adhoc[name] = AdHoc(target.id)
         try:
-            return await self._adhoc_joined(name, kept, target, password, settings, agent, graph, node, title, approved)
+            return await self._adhoc_joined(name, kept, target, password, settings, agent, graph, node, title, approved, relay)
         except BaseException:
             await self._adhoc_closed(name, None)
             raise
@@ -2152,10 +2178,11 @@ class Desks:
             await self._adhoc_closed(name, None)
             raise
 
-    def connect_asked(self, ask: str, given_id: str, password: str, agent: str, seat: SeatId, route: tuple[str, dict[str, str]]) -> None:
+    def connect_asked(self, ask: str, given_id: str, password: str, agent: str, seat: SeatId, route: tuple[str, dict[str, str]],
+                      relay: adhoc.Relay = "private") -> None:
         """Holds a desk/connect's password, in memory only, while the operator decides; it lapses unanswered after CONNECT_ASK_S, and the
-        operator's request, whose Accept goes to route, is withdrawn."""
-        asked = self._asked[ask] = AskedConnect(given_id, password, agent, route)
+        operator's request, whose Accept goes to route, is withdrawn. The approved dial takes the same relay the card named."""
+        asked = self._asked[ask] = AskedConnect(given_id, password, agent, route, relay)
         asked.expiry = TASKS.spawn(f"rigdesk-connect-ask-{ask}", self._connect_lapsed(ask, seat))
 
     def connect_dropped(self, ask: str) -> None:
@@ -2179,7 +2206,7 @@ class Desks:
                               "minutes or Rig restarted. The agent can desk/connect again.")
         if asked.expiry is not None:
             asked.expiry.cancel()
-        joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
+        joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True, relay=asked.relay)
         target = adhoc.target_of(asked.target)
         if always and not isinstance(target, str):
             await self.grant_id(target.id, f"agent:{agent}", asked.password)
@@ -2206,17 +2233,17 @@ class Desks:
         kept = self._adhoc[name] = AdHoc(target.id, words="knocking")
         return target, name, kept
 
-    async def knock_routes(self, target: adhoc.Target, kept: AdHoc, agent: str) -> tuple[list[adhoc.Route], list[prompts.LinkedPhone] | str]:
+    async def knock_routes(self, target: adhoc.Target, kept: AdHoc, agent: str, relay: adhoc.Relay = "private") -> tuple[list[adhoc.Route], list[prompts.LinkedPhone] | str]:
         """Where a knock goes, in order (_adhoc_routes), and the phones read for it; the bridge's token and the ID server's key are kept for its bridges."""
         settings = await asyncio.to_thread(self.host.settings, RigdeskSettings)
         secret = f"adhoc-{target.id}"
         token_file = Path(await self._keep_secret(secret, "token", secrets.token_urlsafe(32))).expanduser()
-        server = settings.connect_server
-        key_file = Path(await self._keep_secret(secret, "key", target.key or (server.key if server is not None else adhoc.PUBLIC_KEY))).expanduser()
-        kept.files = (token_file, key_file)
+        server = self.relay_server(target, settings, relay)
+        key_file = None if server is None else Path(await self._keep_secret(secret, "key", server[1])).expanduser()
+        kept.files = (token_file,) if key_file is None else (token_file, key_file)
         busy = {pc for pc, held in self._sessions.items() if pc in settings.pcs and held.agent != agent}
         phones = await self.phones()
-        return await self._adhoc_routes(target, settings, key_file, busy, phones), phones
+        return await self._adhoc_routes(target, settings, key_file, busy, phones, None if server is None else (server[0], server[2])), phones
 
     async def knock_bridge(self, name: str, kept: AdHoc, target: adhoc.Target, route: adhoc.Route) -> PcLink | str:
         """A knock-once rigdesk-bridge on route (no password: it dials nothing until POST /offer knocks), up as one of Rig's PC links; or why it is not."""
@@ -2308,7 +2335,7 @@ class Desks:
         return await self._tell(Held(pc, agent, seat.graph, seat.node, "", key, now_ms()), words, key, "queue")
 
     async def _adhoc_joined(self, name: str, kept: AdHoc, target: adhoc.Target, password: str | Invited, settings: RigdeskSettings,
-                            agent: str, graph: str, node: str, title: str, approved: bool) -> tuple[Held, str]:
+                            agent: str, graph: str, node: str, title: str, approved: bool, relay: adhoc.Relay = "private") -> tuple[Held, str]:
         secret = f"adhoc-{target.id}"
         if isinstance(password, Invited):
             claim = json.dumps({"grant": password.grant, "secret": password.secret, "agent_id": agent, "agent_title": title or agent})
@@ -2318,12 +2345,12 @@ class Desks:
             password_file = Path(await self._keep_secret(secret, "password", password)).expanduser()
             login = ("--password-file", str(password_file))
         token_file = Path(await self._keep_secret(secret, "token", secrets.token_urlsafe(32))).expanduser()
-        server = settings.connect_server
-        key_file = Path(await self._keep_secret(secret, "key", target.key or (server.key if server is not None else adhoc.PUBLIC_KEY))).expanduser()
-        kept.files = (password_file, token_file, key_file)
+        server = None if isinstance(password, Invited) else self.relay_server(target, settings, relay)
+        key_file = None if server is None else Path(await self._keep_secret(secret, "key", server[1])).expanduser()
+        kept.files = (password_file, token_file) if key_file is None else (password_file, token_file, key_file)
         busy = {pc: held.title for pc, held in self._sessions.items() if pc in settings.pcs and held.agent != agent}
         routes = ([await self._invite_route(target, settings, busy)] if isinstance(password, Invited)
-                  else await self._adhoc_routes(target, settings, key_file, set(busy), await self.phones()))
+                  else await self._adhoc_routes(target, settings, key_file, set(busy), await self.phones(), None if server is None else (server[0], server[2])))
         if isinstance(password, Invited):
             kept.device = routes[0].rigdesk
         # Only our own PCs are dialed unasked; any other waits for the operator's approval, and once given, ours are not tried again.
@@ -2363,7 +2390,7 @@ class Desks:
         else:
             if outside:
                 raise ConnectAsk(target.id, outside[0].words, tuple(tried))
-            raise DeskRefused(f"{target.id} could not be reached")
+            raise DeskRefused(f"{target.id} could not be reached" + ("" if isinstance(password, Invited) else self.no_relay(target, relay)))
         assert kept.process is not None
         kept_password = None if isinstance(password, Invited) else str(password_file)
         link = self._adhoc_link(name, route, target, port, token_file, kept_password)

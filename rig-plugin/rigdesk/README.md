@@ -29,7 +29,7 @@ On the PC, in RustDesk's settings:
 
 * Security → **Enable direct IP access** (port 21118), and **Use permanent password** with a password set, for
   unattended access; with no password kept in Rig, an agent joins only by the person's Allow (see `desk/request`);
-* the PC on your tailnet (Tailscale installed and signed in). No public RustDesk server is used.
+* the PC on your tailnet (Tailscale installed and signed in). No public RustDesk server is used, unless an agent's `desk/connect` asks for relay `"public"`.
 
 On the Rig host, put `rigdesk-bridge` on `PATH` (or name it as `bridge_bin`): CI builds it as the
 `rigdesk-bridge-linux-x64` artifact of the `stock` workflow. Keep the PC's password in a 0600 file, and a token of
@@ -242,6 +242,11 @@ Known limits against a RigDesk PC:
   is told so. The knock goes to the phone's own tailnet address first, then to our PCs on the tailnet that answer, then
   to the ID server; a route that is not the device answers "Offline" and the next is tried. Each route gets a
   `rigdesk-bridge --once` with no password, which dials nothing until Rig knocks.
+* `relay` picks the ID server a bare ID goes through after the tailnet, for both forms of `desk/connect`. `"private"`,
+  the default, is our own: `connect_server`, else `id_server`. With neither set, a bare ID goes over the tailnet alone,
+  and a device no route reaches is refused with a pointer to `"public"`. `"public"` is RustDesk's public server
+  `rs-ny.rustdesk.com`, used only when the agent asks for it. The card names every route, in order, so the operator
+  sees a public server before anything is dialed through it. The tailnet routes come first either way.
   Trust: the tailnet vouches for a phone's hello, since only the tailnet reaches Rig Assistant's socket and only the
   operator's devices are on it. A false hello misplaces a notification and nothing more. The device dialed still checks
   that the login names its own ID, and a phone admits a knock vouched accepted only for an ask its own person accepted,
@@ -257,8 +262,8 @@ Known limits against a RigDesk PC:
   direct IP access on, on port 21118 unless the address says otherwise, and must show that ID. Known limits:
   * a request open when Rig restarts stays open, as nothing that would withdraw it outlives the restart; its password
     is gone, so a later Accept refuses and dials nothing;
-  * Accept dials through the ID server RigDesk's settings name at that moment: if `connect_server` changed after the
-    request was filed, that is not the server the request named.
+  * Accept dials through the relay the request named, on the ID server RigDesk's settings name at that moment: if
+    `connect_server` or `id_server` changed after the request was filed, that is not the server the request named.
 * `desk/join(link)` with a device's invite, `rigdesk://id.<RustDesk ID>/<grant>#<secret>` — the person at RigDesk on
   Android made it, and it needs no password. Rig dials the one tailnet address it knows is the device:
   the settings entry that is the device (see linking above), else the tailnet address the phone saying the link's ID

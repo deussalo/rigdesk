@@ -80,29 +80,35 @@ class Knock:
     rig_answer: asyncio.Future[str] | None = None
     task: asyncio.Task[None] | None = None
     joined: bool = False
+    relay: adhoc.Relay = "private"
 
 
-async def start(desks: Desks, ask: str, given_id: str, why: str, agent: str, graph: str, seat: SeatId, title: str, activation_id: str | None) -> dict[str, Any]:
+async def start(desks: Desks, ask: str, given_id: str, why: str, agent: str, graph: str, seat: SeatId, title: str, activation_id: str | None,
+                relay: adhoc.Relay = "private") -> dict[str, Any]:
     """Files the card and starts asking the device; what the agent is told now. Raises DeskRefused for an ID that cannot be asked."""
     target, name, kept = await desks.knock_begin(given_id, agent, graph)
     try:
-        routes, phones = await desks.knock_routes(target, kept, agent)
+        routes, phones = await desks.knock_routes(target, kept, agent, relay)
+        if not routes:
+            from .desks import DeskRefused
+            raise DeskRefused(f"{target.id} was not dialed: no phone or PC of ours on the tailnet answers to it" + desks.no_relay(target, relay))
+        via = _via(routes)
         tap = prompts.one_tap_of(target.id, phones)
         operator = await desks.operator_name()
         phone = tap.phone if tap.state == "ready" and operator else None
         then: JsonObject = {"agent": agent, "graph": graph, "id": target.id, "ask": ask}
         if phone is not None:
             reason = Titled(f"Asks to join RustDesk ID {target.id}, phone {phone}: {why.strip()}",
-                            "The phone asks its person too, as one notification. Accept lets the agent in for one session now, while the phone's screen "
+                            f"{via} The phone asks its person too, as one notification. Accept lets the agent in for one session now, while the phone's screen "
                             "sharing runs. With sharing off, only the person's tap can let the agent in, because Android requires it. Cancel withdraws the "
                             "request on both sides. The first answer wins.")
             offered = ACCEPT_CANCEL
         else:
             reason = Titled(f"Asks to join RustDesk ID {target.id}: {why.strip()}",
-                            f"{target.id} asks its own person on the device: a stock RustDesk shows its click-to-accept prompt. Rig cannot answer that prompt, "
+                            f"{via} {target.id} asks its own person on the device: a stock RustDesk shows its click-to-accept prompt. Rig cannot answer that prompt, "
                             f"so Cancel is the one choice here: it withdraws the request.{_unlinked(tap, operator)}")
             offered = prompts.CANCEL_ONLY
-        knock = Knock(ask, name, target, kept, seat, agent, graph, title, then, phone, routes)
+        knock = Knock(ask, name, target, kept, seat, agent, graph, title, then, phone, routes, relay=relay)
         desks.knocks[ask] = knock
         state = await desks.host.confirm(seat, ask, reason, activation_id, Then(provision=KNOCK_CONFIRMED, given=then, operator_only=True), offered)
     except BaseException:
@@ -117,6 +123,11 @@ async def start(desks: Desks, ask: str, given_id: str, why: str, agent: str, gra
     return {"id": target.id, "joined": False, "ask": ask, "state": state,
             "said": (f"Nothing is joined yet, and nothing needed approval to dial: {how}. Your next input says when the session is up, or that the request "
                      "was denied, cancelled or lapsed. A decision cancel means the operator withdrew it in Rig.")}
+
+
+def _via(routes: list[adhoc.Route]) -> str:
+    """The card's first sentence: where Rig dials, so a public ID server is never used unseen."""
+    return "Dialed " + ", then ".join(route.words for route in routes) + "."
 
 
 def _unlinked(tap: prompts.OneTap, operator: str) -> str:
@@ -321,7 +332,7 @@ async def _dial(desks: Desks, knock: Knock, vouch: Vouch) -> str:
         if knock.route is None:
             if not knock.routes:
                 tried = "; ".join(knock.tried) or "no route was found"
-                return f"refused: {knock.target.id} answered on no route Rig knows ({tried})"
+                return f"refused: {knock.target.id} answered on no route Rig knows ({tried}){desks.no_relay(knock.target, knock.relay)}"
             route = knock.routes.pop(0)
             link = await desks.knock_bridge(knock.name, knock.kept, knock.target, route)
             if isinstance(link, str):

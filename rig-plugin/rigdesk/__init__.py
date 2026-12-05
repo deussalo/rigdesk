@@ -118,6 +118,9 @@ class ConnectInput(ToolInput):
                                        "person, or the operator in Rig, then lets you in for one session.")
     why: str = Field(min_length=1, max_length=1000, description="What you need the PC for, in a sentence or two: unless it is one of our RigDesk PCs, the operator "
                                                                 "reads it before deciding whether Rig dials it.")
+    relay: adhoc.Relay = Field(default="private", description="Which ID server a bare ID goes through after the tailnet: \"private\", Rig's own (the default); "
+                                                              "\"public\", RustDesk's public server, only when the PC is registered there and the operator said so. "
+                                                              "The operator's card names the server. The tailnet is tried first either way.")
 
 
 class RequestInput(ToolInput):
@@ -253,11 +256,11 @@ async def _connect(desks: Desks, call: Call, given: ConnectInput) -> Answer:
     password = given.password.get_secret_value() if given.password is not None else await desks.granted_password(given.id, agent, graph)
     if password is None:
         try:
-            return await knocks.start(desks, new_id("desk"), given.id, given.why, agent, graph, call.contract.place.seat, title, call.kernel.activation_id)
+            return await knocks.start(desks, new_id("desk"), given.id, given.why, agent, graph, call.contract.place.seat, title, call.kernel.activation_id, given.relay)
         except Exception as failed:  # noqa: BLE001
             return _refused(call, failed)
     try:
-        held, reached = await desks.connect(given.id, password, agent, graph, node, title)
+        held, reached = await desks.connect(given.id, password, agent, graph, node, title, relay=given.relay)
     except ConnectAsk as outside:
         return await _ask_connect(desks, call, given, password, outside)
     except Exception as failed:  # noqa: BLE001
@@ -281,7 +284,7 @@ async def _ask_connect(desks: Desks, call: Call, given: ConnectInput, password: 
               "Always allow does the same and keeps the password, so this agent's later desk/connect to this ID joins with no ask, until you revoke it on the "
               "RigDesk page. Deny dials nothing.")[:2000]
     then = {"agent": agent, "graph": graph, "id": outside.target, "ask": asked}
-    desks.connect_asked(asked, given.id, password, agent, seat, (CONNECT_CONFIRMED.name, then))
+    desks.connect_asked(asked, given.id, password, agent, seat, (CONNECT_CONFIRMED.name, then), given.relay)
     try:
         state = await desks.host.confirm(seat, asked, Titled(asks, reason), call.kernel.activation_id, Then(provision=CONNECT_CONFIRMED.name, given=then, operator_only=True),
                                          CONNECT_CHOICES)
@@ -717,8 +720,8 @@ def _built(desks: Desks) -> tuple[ToolDef, ...]:
                                   "Given a RustDesk ID and password instead, call desk/connect.",
                     JoinInput, _join),
             _native(desks, "leave", "Leave the RigDesk PC you joined; its session ends.", LeaveInput, _leave),
-            _native(desks, "connect", "Join a PC or phone by the RustDesk ID you were given: a stock RustDesk PC on RustDesk's public server, one on a self-hosted "
-                                      "server as ID@host?key=<key>, one on the tailnet as ID@<100.64.0.0/10 address or *.ts.net name>, or a phone or RigDesk PC of ours by the "
+            _native(desks, "connect", "Join a PC or phone by the RustDesk ID you were given: over the tailnet, then through Rig's own ID server (relay \"private\", "
+                                      "the default) or RustDesk's public server (relay \"public\"), one on another self-hosted server as ID@host?key=<key>, one on the tailnet as ID@<100.64.0.0/10 address or *.ts.net name>, or a phone or RigDesk PC of ours by the "
                                       "ID it shows. Nothing needs setting up in Rig. With no password, nothing needs approval to dial: the device asks its person (one tap on a "
                                       "phone with Rig Assistant, RustDesk's own accept prompt on a PC), the operator can also accept a phone in Rig, and the answer arrives as "
                                       "your next input. With the password you were given (permanent or one-time), one of ours joins at once and any other PC is dialed only once "

@@ -16,6 +16,8 @@ import socket
 from dataclasses import dataclass
 from typing import Literal
 
+# Which ID server a bare ID is dialed through after the tailnet: ours (private), or RustDesk's public one only when the agent asks for it.
+Relay = Literal["private", "public"]
 # RustDesk's own public ID server and the key its clients are built with.
 PUBLIC_HOST = "rs-ny.rustdesk.com"
 PUBLIC_KEY = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw="
