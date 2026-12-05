@@ -36,6 +36,10 @@ class ServerModel with ChangeNotifier {
   bool _showElevation = false;
   bool hideCm = false;
   int _connectStatus = 0; // Rendezvous Server status
+  // On Android: whether the ID server answered this device's registration, and whether the direct listener takes tailnet sessions.
+  bool _idServerReady = false;
+  bool _tailnetReady = false;
+  String _idServerHost = '';
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
   bool _allowNumericOneTimePassword = false;
@@ -70,6 +74,10 @@ class ServerModel with ChangeNotifier {
   bool get showElevation => _showElevation;
 
   int get connectStatus => _connectStatus;
+  /// The ID server answered: this device is registered there, so it is reachable by ID and Change ID works.
+  bool get idServerReady => _idServerReady;
+  bool get tailnetReady => _tailnetReady;
+  String get idServerHost => _idServerHost;
 
   String get verificationMethod {
     final index = [
@@ -156,8 +164,17 @@ class ServerModel with ChangeNotifier {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
       final statusNum = connectionStatus['status_num'] as int;
-      if (statusNum != _connectStatus) {
+      final idServer = connectionStatus['id_server'] as bool? ?? statusNum > 0;
+      final tailnet = connectionStatus['tailnet'] as bool? ?? false;
+      final host = connectionStatus['host'] as String? ?? '';
+      if (statusNum != _connectStatus ||
+          idServer != _idServerReady ||
+          tailnet != _tailnetReady ||
+          host != _idServerHost) {
         _connectStatus = statusNum;
+        _idServerReady = idServer;
+        _tailnetReady = tailnet;
+        _idServerHost = host;
         notifyListeners();
       }
 

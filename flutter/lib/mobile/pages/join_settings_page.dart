@@ -20,6 +20,20 @@ String joinChoiceLabel(String approveMode) {
   }
 }
 
+/// Where this device takes sessions: "Ready on <ID server>" only once the ID server answered its registration; "Ready on the
+/// tailnet" while only the direct listener runs, which is no proof the ID server is reached.
+String readyLabel(ServerModel model) {
+  final host = model.idServerHost;
+  if (model.idServerReady) {
+    final on = host.isEmpty ? translate('the ID server') : host;
+    return model.tailnetReady
+        ? '${translate('Ready on')} $on ${translate('and on the tailnet')}'
+        : '${translate('Ready on')} $on';
+  }
+  if (host.isEmpty) return translate('Ready on the tailnet');
+  return '${translate('Ready on the tailnet')}. $host ${translate('has not answered, so this device cannot be reached by its ID there')}';
+}
+
 /// Opens the join settings page: the Share screen's own settings, one page instead of a popup menu.
 void openJoinSettings(BuildContext context) {
   Navigator.push(
@@ -113,7 +127,7 @@ class _JoinSettingsPageState extends State<JoinSettingsPage> {
         final method = model.verificationMethod;
         final oneTime = method != kUsePermanentPassword;
         final numericFixed = isOptionFixed(kOptionAllowNumericOneTimePassword);
-        final idWaiting = model.connectStatus <= 0;
+        final idWaiting = !model.idServerReady;
 
         Widget whoTile(String value, String title, String subtitle) =>
             RadioListTile<String>(
@@ -197,9 +211,9 @@ class _JoinSettingsPageState extends State<JoinSettingsPage> {
                 key: const ValueKey('join-change-id'),
                 enabled: !idWaiting,
                 title: Text(translate('Change ID')),
-                subtitle: Text(translate(idWaiting
-                    ? 'Waits for the ID server: this phone is not connected to it yet.'
-                    : 'Pick a new ID for this phone.')),
+                subtitle: Text(idWaiting
+                    ? '${translate('Waits for the ID server')} ${model.idServerHost} ${translate('to answer: a new ID is registered there.')}'
+                    : translate('Pick a new ID for this phone.')),
                 onTap: changeIdDialog,
               ),
             ],

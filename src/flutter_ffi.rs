@@ -1195,11 +1195,16 @@ pub fn main_get_connect_status() -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut state = hbb_common::config::get_online_state();
-        if state > 0 || crate::rendezvous_mediator::is_direct_listening() {
-            state = 1;
-        }
-        serde_json::json!({ "status_num": state }).to_string()
+        // id_server: the ID server answered this device's last registration (its latency is recorded only on a reply), so it is
+        // registered there and reachable by ID. tailnet: the direct listener takes sessions on the tailnet, with no ID server.
+        // status_num stays 1 when either holds, so a tailnet-only phone is not left "connecting" forever.
+        let online = hbb_common::config::get_online_state();
+        let id_server = online > 0;
+        let tailnet = crate::rendezvous_mediator::is_direct_listening();
+        let state = if id_server || tailnet { 1 } else { online };
+        let host = config::Config::get_rendezvous_server();
+        let host = host.strip_suffix(&format!(":{}", config::RENDEZVOUS_PORT)).unwrap_or(&host).to_owned();
+        serde_json::json!({ "status_num": state, "id_server": id_server, "tailnet": tailnet, "host": host }).to_string()
     }
 }
 

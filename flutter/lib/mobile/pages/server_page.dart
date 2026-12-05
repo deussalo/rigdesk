@@ -365,9 +365,10 @@ class ServerInfo extends StatelessWidget {
         ]);
       } else {
         return Row(children: [
-          const Icon(Icons.check, color: colorPositive, size: iconSize)
+          Icon(serverModel.idServerReady ? Icons.check : Icons.lan_outlined,
+                  color: colorPositive, size: iconSize)
               .marginOnly(right: iconMarginRight),
-          Expanded(child: Text(translate('Ready')))
+          Expanded(child: Text(readyLabel(serverModel)))
         ]);
       }
     }
