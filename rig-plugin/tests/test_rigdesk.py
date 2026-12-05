@@ -701,7 +701,7 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
             assert "public server" in said and "refused the login: Wrong Password" in said and "hunter2" not in said, said
             assert "refused the login: Wrong Password" in again, again
             assert dialed.read_text().count("--login-id") == 1 and dialed.read_text().count("--id-server") == 2, dialed.read_text()
-            assert "nothing was dialed" in gone, gone
+            assert "nothing was dialed" in gone and "started again" in gone and "lapsed" not in gone, gone
             assert os.listdir(Path(state) / "secrets") == [] and desks.entries() == () and desks.held_by("a1", "g") is None
 
     asyncio.run(run())
@@ -970,6 +970,12 @@ def test_a_connect_ask_that_lapses_is_withdrawn_from_the_operator_and_its_agent_
                 desks_module.CONNECT_ASK_S = lapse
             assert ended == [(seat, "p", {"ask": "desk-1"})], ended
             assert len(told) == 1 and "lapsed" in told[0] and "request is withdrawn" in told[0] and "hunter2" not in told[0], told
+            try:
+                await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+            except desks_module.PasswordGone as gone:
+                assert "lapsed after" in str(gone) and "started again" not in str(gone), gone
+            else:
+                raise AssertionError("an Accept after the lapse dialed")
 
     asyncio.run(run())
 

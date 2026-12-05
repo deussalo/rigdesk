@@ -558,6 +558,8 @@ class Desks:
         # Each stock PC's one-tap link as the last settings pass read it, for the page and desk/pcs; a prompt asks afresh.
         self._one_taps: dict[str, prompts.OneTap] = {}
         self._asked: dict[str, AskedConnect] = {}
+        # The desk/connects whose password lapsed unanswered, so an Accept after it says so; any other password gone went with a stop of this plugin.
+        self._lapsed: set[str] = set()
         self._adhoc_lost: list[Held] = []
         # Why an agent's session ended without its asking, by (agent, graph): its next desk call's refusal says so, until it joins again.
         self._ended_why: dict[tuple[str, str], str] = {}
@@ -2074,8 +2076,9 @@ class Desks:
         succeeds or the request lapses, so an Accept after a failed dial dials again."""
         asked = self._asked.get(ask)
         if asked is None:
-            raise PasswordGone(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as the request went unanswered for {CONNECT_ASK_S // 60} "
-                               "minutes or Rig restarted. The agent can desk/connect again.")
+            why = (f"it lapsed after {CONNECT_ASK_S // 60} minutes unanswered" if ask in self._lapsed
+                   else "the RigDesk plugin has started again since the agent asked, and a password is held in memory only")
+            raise PasswordGone(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as {why}. The agent can desk/connect again.")
         joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
         self.connect_dropped(ask)
         return joined
@@ -2083,6 +2086,8 @@ class Desks:
     async def _connect_lapsed(self, ask: str, seat: SeatId) -> None:
         await asyncio.sleep(CONNECT_ASK_S)
         asked = self._asked.pop(ask, None)
+        if asked is not None:
+            self._lapsed.add(ask)
         if asked is None or not await self.host.route_ended(seat, *asked.route):
             return
         words = (f"RigDesk: your desk/connect to {asked.target} lapsed: the operator did not approve it within {CONNECT_ASK_S // 60} minutes, so nothing was dialed, "
