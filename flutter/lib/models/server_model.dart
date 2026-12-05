@@ -11,6 +11,7 @@ import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
+import '../common/rigdesk.dart';
 import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
@@ -108,6 +109,8 @@ class ServerModel with ChangeNotifier {
 
   setApproveMode(String mode) async {
     await bind.mainSetOption(key: kOptionApproveMode, value: mode);
+    // Rig Assistant's hello says whether assigned agents join with no tap, which password-only turns off.
+    if (isAndroid) gFFI.invokeMethod(kRigHelloAgain);
     /*
     if (mode != 'password') {
       await bind.mainSetOption(
@@ -544,13 +547,13 @@ class ServerModel with ChangeNotifier {
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             _clients[index].rigJoined = client.rigJoined;
-            _clients[index].rigJoinedHow = client.rigJoinedHow;
+            _clients[index].rigJoinedSaid = client.rigJoinedSaid;
             notifyListeners();
             return;
           }
           _clients[index].authorized = true;
           _clients[index].rigJoined = client.rigJoined;
-          _clients[index].rigJoinedHow = client.rigJoinedHow;
+          _clients[index].rigJoinedSaid = client.rigJoinedSaid;
           _clients[index].privacyMode = client.privacyMode;
         }
       } else {
@@ -845,7 +848,7 @@ class Client {
   bool incomingVoiceCall = false;
   // RigDesk: "<agent> joined" and how ("your Accept on this phone") on Android once a Rig session is in, else empty.
   String rigJoined = "";
-  String rigJoinedHow = "";
+  String rigJoinedSaid = "";
 
   RxInt unreadChatMessageCount = 0.obs;
 
@@ -879,7 +882,7 @@ class Client {
     inVoiceCall = json['in_voice_call'];
     incomingVoiceCall = json['incoming_voice_call'];
     rigJoined = json['rig_joined'] ?? '';
-    rigJoinedHow = json['rig_joined_how'] ?? '';
+    rigJoinedSaid = json['rig_joined_said'] ?? '';
   }
 
   Map<String, dynamic> toJson() {

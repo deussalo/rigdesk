@@ -3275,13 +3275,27 @@ pub mod server_side {
         jboolean::from(true)
     }
 
+    /// Whether the config may be read: its directory is set, so the first read loads the device's own.
+    fn config_located() -> bool {
+        !config::APP_DIR.read().unwrap().is_empty()
+    }
+
     /// RigDesk: this device's RustDesk ID, which Rig Assistant's hello names so Rig links the phone to its stock entry;
     /// empty while the config's directory is unknown, so the read never loads a config from nowhere.
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_rigOwnId(env: JNIEnv, _class: JClass) -> jstring {
-        let located = !config::APP_DIR.read().unwrap().is_empty();
-        let id = if located { config::Config::get_id() } else { String::new() };
+        let id = if config_located() { config::Config::get_id() } else { String::new() };
         env.new_string(id).unwrap_or_default().into_raw()
+    }
+
+    /// RigDesk: whether Rig Assistant's hello tells Rig that assigned agents join with no tap: the person's setting, and never
+    /// while the config's directory is unknown.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_rigOffersNoTap(_env: JNIEnv, _class: JClass) -> jboolean {
+        if !config_located() {
+            return jboolean::from(false);
+        }
+        jboolean::from(hbb_common::config::LocalConfig::get_option(base::rig_knock::ASSIGNED_NO_TAP) == "Y")
     }
 
     /// RigDesk: whether this phone listens for Rig's knock now (its direct server is up).
