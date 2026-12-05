@@ -3,7 +3,7 @@ name: id-only-emulator-build
 
 on:
   push:
-    branches: [rig/rigdesk/id-only-proof2]
+    branches: [rig/rigdesk/on-demand-proof3]
     paths: [.github/workflows/id-only-emulator-build.yml]
 
 permissions:
@@ -223,3 +223,4 @@ jobs:
 # proof2 rebuild on 3a85f35e7
 # rebuild on 323481211
 # rebuild on e1aee0ce8
+# proof3 build on a8ceee561

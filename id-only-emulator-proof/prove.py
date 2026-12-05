@@ -445,6 +445,23 @@ def main():
         record("I2-id-only-one-tap-on-the-phone", answer == "allow" and logged.get("logged_in") is True and inside is True and not second and told,
                f"bridge --once with no password; answered {answer!r}; /login {logged}; screenshot through the session {inside}; second prompts {second}; joined notices {joined_notices()}")
         end(ask)
+    def i6_start_rigdesk():
+        """On-demand start: with the app stopped, Rig Assistant's link notification's Start RigDesk and Android's Start now get the phone listening for Rig."""
+        fresh_phone()
+        was = listening()
+        sh("cmd statusbar expand-notifications", check=False); time.sleep(1.5)
+        for attempt in range(8):
+            xml = dump(); ns = nodes(xml)
+            if any(n[0].strip().lower() == "start rigdesk" or n[1].strip().lower() == "start rigdesk" for n in ns): break
+            ours = [n for n in ns if "Keeps the link to Rig" in (n[0] + n[1]) or n[0].strip() == "Rig Assistant"]
+            if ours: _, _, a, b, c, e = ours[0]; sh(f"input swipe {(a + c) // 2} {b + 5} {(a + c) // 2} {e + 300} 300")
+            time.sleep(1)
+        tapped = tap_label("Start RigDesk", seconds=10, name="i6-1-start-rigdesk")
+        start_now = tap_label("Start now", "Start", seconds=25, name="i6-2-start-now") if tapped else None
+        on = until(listening, 40, 0.5)
+        shot("i6-3-after")
+        record("I6-start-rigdesk-from-the-link-notification-with-the-app-stopped", not was and bool(tapped) and bool(start_now) and bool(on),
+               f"listening before {was}; tapped {tapped!r}; Start now {start_now!r}; listening after {bool(on)}; service {service_running()}")
     def i3_rig_accept():
         """Acceptance 2: ID only; the operator's Accept in Rig lets the agent in with no tap, while the phone's sharing runs."""
         if not listening(): raise RuntimeError("needs the phone's sharing on, from I2")
@@ -661,6 +678,7 @@ def main():
     step("I3-rig-accept", i3_rig_accept)
     step("I4-forged", i4_forged_rig_accept)
     step("I5-password", i5_password)
+    step("I6-start-rigdesk", i6_start_rigdesk)
     step("M-sharing-on", lambda: None if has_join_page() else m_menu("sharing-on")() if listening() else record("M-sharing-on", False, "sharing was not on after I5"))
     if has_join_page():
         step("J-page", j_rounds)
