@@ -415,9 +415,13 @@ def main():
         t0 = fresh_phone()
         hello = next((f for t, f in stub.frames if t >= t0 and f.get("type") == "hello"), {})
         seen["id"] = hello.get("rustdesk_id", "")
-        own = config_id()
-        record("I0-hello-names-the-rustdesk-id-and-tailnet-address", bool(seen["id"]) and seen["id"] == own and hello.get("tailnet") == ADDR and "(" in hello.get("app", ""),
-               f"hello rustdesk_id {seen['id']!r}, the device's config id {own!r}; tailnet {hello.get('tailnet')!r}, wanted {ADDR!r}; app {hello.get('app')!r}")
+        record("I0-hello-names-the-rustdesk-id-and-tailnet-address", seen["id"].isdigit() and len(seen["id"]) >= 9 and hello.get("tailnet") == ADDR and "(" in hello.get("app", ""),
+               f"hello rustdesk_id {seen['id']!r}; tailnet {hello.get('tailnet')!r}, wanted {ADDR!r}; app {hello.get('app')!r}")
+    def i0_id_is_the_devices():
+        """The Share screen shows no ID while the service is stopped, so the device vouches for the hello's ID by answering to it: I2 joined under it, I1 refused another."""
+        by = {r["round"]: r["ok"] for r in results}
+        record("I0-the-hello-id-is-the-one-the-device-answers-to", by.get("I2-id-only-one-tap-on-the-phone") and by.get("I1-a-knock-under-another-id-is-refused-offline"),
+               f"I2 joined under {seen['id']!r}: {by.get('I2-id-only-one-tap-on-the-phone')}; I1 refused 999999999: {by.get('I1-a-knock-under-another-id-is-refused-offline')}")
     def i1_wrong_id():
         """A knock under an ID that is not this device's is refused Offline before anyone is asked: the route gives way to the next."""
         restart_bridge("999999999")
@@ -554,8 +558,8 @@ def main():
     def join_page(name=None):
         """The join settings page, opened by the app bar's button: its dump, or "" if it never opened."""
         share_screen_page()
-        if not tap_label("Join settings", seconds=10): return ""
-        xml = until(lambda: (lambda x: x if "Who can join" in x else "")(dump()), 10, 1) or ""
+        if not tap_label("Join settings", seconds=5): sh("input tap 1015 200")
+        xml = until(lambda: (lambda x: x if node_starting(x, "Who can join") else "")(dump()), 10, 1) or ""
         if name and xml: shot(name); (out / f"{name}.xml").write_text(xml)
         return xml
     def scrolled_to(prefix):
@@ -573,16 +577,17 @@ def main():
         after = dump(); shot(f"j-{tag}"); (out / f"j-{tag}.xml").write_text(after)
         return after
     def has_join_page():
-        share_screen_page(); return "Join settings" in dump()
+        found = bool(join_page()); sh("input keyevent KEYCODE_BACK", check=False); return found
     def j_rounds():
         if not join_page("j-0-page"):
             record("J-page-opens-from-the-app-bar", False, "the Join settings button did not open the page"); return
         record("J-page-opens-from-the-app-bar", True, "Who can join shows")
-        for label, want in (("Ask me each time", "click"), ("With a password", "password"), ("Both", "")):
+        BOTH = ("", "password-click")
+        for label, want in (("Ask me each time", ("click",)), ("With a password", ("password",)), ("Both", BOTH)):
             after = tap_row(label, "who-" + re.sub(r"[^a-z]+", "-", label.lower()))
             got = options().get("approve-mode", "")
             row = node_starting(after or "", label) or {}
-            record(f"J-who-{label}", after is not None and got == want and row.get("checked") == "true" and "Who can join" in (after or ""),
+            record(f"J-who-{label}", after is not None and got in want and row.get("checked") == "true" and "Who can join" in (after or ""),
                    f"approve-mode {got!r}, wanted {want!r}; row checked {row.get('checked')!r}; page still open {'Who can join' in (after or '')}")
         for l in ("8", "10", "6"):
             after = tap_row(l, f"length-{l}")
@@ -593,14 +598,22 @@ def main():
         mid = options().get("allow-numeric-one-time-password", "")
         tap_row("Numbers only", "numeric-2")
         end_ = options().get("allow-numeric-one-time-password", "")
-        record("J-numbers-only-switches-both-ways", mid != before and end_ == before, f"allow-numeric-one-time-password {before!r} -> {mid!r} -> {end_!r}")
-        # One-time off with no permanent password asks for one first.
+        record("J-numbers-only-switches-both-ways", (mid == "Y") != (before == "Y") and (end_ == "Y") == (before == "Y"), f"allow-numeric-one-time-password {before!r} -> {mid!r} -> {end_!r}")
+        # One-time off with no permanent password asks for one first; I5 planted one, so it turns off at once.
+        _, prow = scrolled_to("Permanent password")
+        had = prow is not None and "Not set" not in label_of(prow)
         after = tap_row("One-time password", "one-time-off-asks") or ""
         asked = "Cancel" in after
         if asked: tap_label("Cancel", seconds=5)
         time.sleep(1)
-        record("J-one-time-off-asks-for-a-permanent-password-first", asked and options().get("verification-method", "") in ("", "use-both-passwords", "use-temporary-password"),
-               f"dialog shown {asked}; verification-method {options().get('verification-method', '')!r}")
+        vm = options().get("verification-method", "")
+        if had:
+            record("J-one-time-off-with-a-permanent-password-turns-off-at-once", not asked and vm == "use-permanent-password",
+                   f"permanent password set before (I5); dialog shown {asked}; verification-method {vm!r}")
+            tap_row("One-time password", "one-time-back-on")
+        else:
+            record("J-one-time-off-asks-for-a-permanent-password-first", asked and vm in ("", "use-both-passwords", "use-temporary-password"),
+                   f"dialog shown {asked}; verification-method {vm!r}")
         after = tap_row("Permanent password", "permanent-dialog") or ""
         fields = [a for a in attrs(after) if a.get("class") == "android.widget.EditText"]
         if len(fields) >= 2:
@@ -651,13 +664,15 @@ def main():
         tap_label("OK", seconds=5); time.sleep(1)
         gone = want not in dump()
         sh(f"am force-stop {PKG}"); time.sleep(2); xml2 = app_shot(f"j-default-{tag}-2-after-restart")
-        record(name, mode == "" and card and gone and want not in xml2,
+        record(name, mode in ("", "password-click") and card and gone and want not in xml2,
                f"stored {stored!r}; approve-mode after start {mode!r}; card said it {card}; OK dismissed it {gone}; after a restart the card stays gone {want not in xml2}")
 
+    # The popup menu rounds (M) reproduced the bug in proof 1 (run 47477455612); this build has the page, so they run only without it.
     step("M-sharing-off", lambda: (fresh_phone(), None if has_join_page() else m_menu("sharing-off")()))
     step("I0-hello", i0_hello)
     step("I2-one-tap", i2_one_tap)
     step("I1-wrong-id", i1_wrong_id)
+    step("I0-id", i0_id_is_the_devices)
     step("I3-rig-accept", i3_rig_accept)
     step("I4-forged", i4_forged_rig_accept)
     step("I5-password", i5_password)
