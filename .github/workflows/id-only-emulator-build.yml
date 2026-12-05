@@ -220,3 +220,4 @@ jobs:
           name: knock-linux-tools
           path: |
             target/release/rigdesk-bridge
+# proof2 rebuild on 3a85f35e7
