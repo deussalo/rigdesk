@@ -137,6 +137,8 @@ def set_up_device(public):
     put(local, "\n".join(lines if planted in lines else lines + ["[options]", planted]) + "\n")
     # Overlay and files only, as a phone set up earlier has them: capture is NOT allowed by appops, so Start now shows.
     for op in ("SYSTEM_ALERT_WINDOW", "MANAGE_EXTERNAL_STORAGE"): sh(f"appops set {PKG} {op} allow", check=False)
+    # Exempt from battery optimisation, as phone-setup.sh does: Android 15 refuses Rig Assistant's link service a foreground start from the background otherwise.
+    sh(f"dumpsys deviceidle whitelist +{PKG}", check=False)
 
 def pump(a, b):
     try:
@@ -295,7 +297,10 @@ def notification_on_screen(name):
     return "accept" in labels and "deny" in labels
 def collapse(): sh("cmd statusbar collapse", check=False); time.sleep(1)
 def service_running(): return "MainService" in sh(f"dumpsys activity services {PKG}", check=False, timeout=20)
-def listening(): return f":{DIRECT:04X}" in sh("cat /proc/net/tcp /proc/net/tcp6", check=False)
+def listening():
+    """A socket in LISTEN (0A) on the direct port: a force-stopped app's closed sockets linger in TIME_WAIT under the same port."""
+    rows = [l.split() for l in sh("cat /proc/net/tcp /proc/net/tcp6", check=False).splitlines()]
+    return any(len(r) > 3 and r[1].endswith(f":{DIRECT:04X}") and r[3] == "0A" for r in rows)
 
 
 # --- slice 4: the no-tap setting -----------------------------------------------------------------------------------------
@@ -693,12 +698,12 @@ def main():
     step("I3-rig-accept", i3_rig_accept)
     step("I4-forged", i4_forged_rig_accept)
     step("I5-password", i5_password)
-    step("I6-start-rigdesk", i6_start_rigdesk)
     step("M-sharing-on", lambda: None if has_join_page() else m_menu("sharing-on")() if listening() else record("M-sharing-on", False, "sharing was not on after I5"))
     if has_join_page():
         step("J-page", j_rounds)
         step("J-default", lambda: j_default_once("password", "J-default-once-password-only-becomes-both-and-says-so", "password"))
         step("J-default-upgrade", lambda: j_default_once("", "J-default-once-upgraded-both-is-told-once", "upgrade"))
+    step("I6-start-rigdesk", i6_start_rigdesk)
     (out / "stub-frames.json").write_text(json.dumps([{"t": round(t, 2), **{k: v for k, v in f.items() if k != "tools"}} for t, f in stub.frames], indent=1))
     failed = [r["round"] for r in results if not r["ok"]]
     log("RESULT", f"{len(results) - len(failed)}/{len(results)} passed", failed)
