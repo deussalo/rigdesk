@@ -67,7 +67,11 @@ class LinkService : Service() {
             // Its own group, as every notification of this app names: Android autogroups an app's ungrouped notifications under
             // a summary whose public face, while the screen is shared, is the bare app name (API 34 does, even with one).
             .setGroup(CHANNEL)
-            .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, SetupActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
+            .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, SetupActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+            // Start RigDesk: Android's Start now, then RigDesk's service, with no trip through the app.
+            .addAction(Notification.Action.Builder(null, "Start RigDesk", PendingIntent.getActivity(this, 1,
+                Intent(Join.ACTION_START_RIGDESK).setPackage(packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)).build())
+            .build()
         try {
             if (Build.VERSION.SDK_INT >= 34) startForeground(ID, shown, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             else startForeground(ID, shown)
