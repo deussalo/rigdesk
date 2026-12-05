@@ -250,6 +250,10 @@ class DeniedByPerson(DeskRefused):
     """The person at the PC dismissed the request on the device while the operator's Accept was logging in: their no wins, and the login is not used."""
 
 
+class PasswordGone(DeskRefused):
+    """An Accept of a desk/connect after Rig dropped its password: no later Accept can dial it, so the operator's request is withdrawn."""
+
+
 class RedirectRefused(DeskRefused, aiohttp.ClientError):
     """A PC or bridge answered a request carrying its token with a redirect. A ClientError too, so every caller that handles an unreachable PC handles it."""
 
@@ -558,6 +562,8 @@ class Desks:
         # Each stock PC's one-tap link as the last settings pass read it, for the page and desk/pcs; a prompt asks afresh.
         self._one_taps: dict[str, prompts.OneTap] = {}
         self._asked: dict[str, AskedConnect] = {}
+        # The desk/connects whose password lapsed unanswered, so an Accept after it says so; any other password gone went with a stop of this plugin.
+        self._lapsed: set[str] = set()
         self._adhoc_lost: list[Held] = []
         # Why an agent's session ended without its asking, by (agent, graph): its next desk call's refusal says so, until it joins again.
         self._ended_why: dict[tuple[str, str], str] = {}
@@ -2198,15 +2204,16 @@ class Desks:
         return await self._granted_password(target.id)
 
     async def connect_approved(self, ask: str, agent: str, graph: str, node: str, title: str, always: bool = False) -> tuple[Held, str]:
-        """The operator's Accept: the asked desk/connect dials out now, with the password held for it. Always allow keeps that password and lets this
-        agent desk/connect to the ID again with no ask, once this join succeeds."""
-        asked = self._asked.pop(ask, None)
+        """The operator's Accept: the asked desk/connect dials out now, with the password held for it. The password stays held until a dial
+        succeeds or the request lapses, so an Accept after a failed dial dials again. Always allow keeps that password and lets this agent
+        desk/connect to the ID again with no ask, once this join succeeds."""
+        asked = self._asked.get(ask)
         if asked is None:
-            raise DeskRefused(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as the request went unanswered for {CONNECT_ASK_S // 60} "
-                              "minutes or Rig restarted. The agent can desk/connect again.")
-        if asked.expiry is not None:
-            asked.expiry.cancel()
+            why = (f"it lapsed after {CONNECT_ASK_S // 60} minutes unanswered" if ask in self._lapsed
+                   else "the RigDesk plugin has started again since the agent asked, and a password is held in memory only")
+            raise PasswordGone(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as {why}. The agent can desk/connect again.")
         joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True, relay=asked.relay)
+        self.connect_dropped(ask)
         target = adhoc.target_of(asked.target)
         if always and not isinstance(target, str):
             await self.grant_id(target.id, f"agent:{agent}", asked.password)
@@ -2300,6 +2307,8 @@ class Desks:
     async def _connect_lapsed(self, ask: str, seat: SeatId) -> None:
         await asyncio.sleep(CONNECT_ASK_S)
         asked = self._asked.pop(ask, None)
+        if asked is not None:
+            self._lapsed.add(ask)
         if asked is None or not await self.host.route_ended(seat, *asked.route):
             return
         words = (f"RigDesk: your desk/connect to {asked.target} lapsed: the operator did not approve it within {CONNECT_ASK_S // 60} minutes, so nothing was dialed, "
@@ -2386,7 +2395,8 @@ class Desks:
             if route.ours is not None and (said[0] == "failed" or said[1] == adhoc.NOT_THIS_PC):
                 tried.append(route.ours)
                 continue
-            raise DeskRefused(adhoc.refusal(target, route, said) + (f" (it is not {', '.join(tried)} either)" if tried else "") + unasked)
+            words = adhoc.refusal(target, route, said) + (f" (it is not {', '.join(tried)} either)" if tried else "") + unasked
+            raise NotLoggedIn(words, "refused") if said[0] == "refused" else DeskRefused(words)
         else:
             if outside:
                 raise ConnectAsk(target.id, outside[0].words, tuple(tried))

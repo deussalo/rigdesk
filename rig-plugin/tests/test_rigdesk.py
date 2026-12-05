@@ -650,7 +650,7 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
     import os
     import stat
     from rigdesk import adhoc, desks as desks_module
-    from rigdesk.desks import ConnectAsk, DeskRefused, RigdeskSettings
+    from rigdesk.desks import ConnectAsk, DeskRefused, NotLoggedIn, PasswordGone, RigdeskSettings
 
     async def run() -> None:
         with tempfile.TemporaryDirectory() as state:
@@ -677,21 +677,32 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
                 desks.connect_asked("desk-1", "105 517 719", "hunter2-secret", "a1", SeatId(GraphName("g"), NodeId("n")), ("p", {"ask": "desk-1"}), "public")
                 try:
                     await desks.connect_approved("desk-1", "a1", "g", "n", "A")
-                except DeskRefused as refused:
+                except NotLoggedIn as refused:
                     said = str(refused)
+                    assert refused.password == "refused", refused.password
                 else:
                     raise AssertionError("a refused login joined")
                 try:
                     await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+                except PasswordGone:
+                    raise AssertionError("a failed dial dropped the password its request still holds") from None
                 except DeskRefused as refused:
                     again = str(refused)
                 else:
-                    raise AssertionError("an approval joined twice")
+                    raise AssertionError("a refused login joined")
+                desks.connect_dropped("desk-1")
+                try:
+                    await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+                except PasswordGone as refused:
+                    gone = str(refused)
+                else:
+                    raise AssertionError("an Accept after the password was dropped did not refuse as spent")
             finally:
                 desks_module.SECRETS, adhoc.answers = secrets_dir, answers
             assert "public server" in said and "refused the login: Wrong Password" in said and "hunter2" not in said, said
-            assert dialed.read_text().count("--login-id") == 1, dialed.read_text()
-            assert "nothing was dialed" in again, again
+            assert "refused the login: Wrong Password" in again, again
+            assert dialed.read_text().count("--login-id") == 1 and dialed.read_text().count("--id-server") == 2, dialed.read_text()
+            assert "nothing was dialed" in gone and "started again" in gone and "lapsed" not in gone, gone
             assert os.listdir(Path(state) / "secrets") == [] and desks.entries() == () and desks.held_by("a1", "g") is None
 
     asyncio.run(run())
@@ -960,6 +971,12 @@ def test_a_connect_ask_that_lapses_is_withdrawn_from_the_operator_and_its_agent_
                 desks_module.CONNECT_ASK_S = lapse
             assert ended == [(seat, "p", {"ask": "desk-1"})], ended
             assert len(told) == 1 and "lapsed" in told[0] and "request is withdrawn" in told[0] and "hunter2" not in told[0], told
+            try:
+                await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+            except desks_module.PasswordGone as gone:
+                assert "lapsed after" in str(gone) and "started again" not in str(gone), gone
+            else:
+                raise AssertionError("an Accept after the lapse dialed")
 
     asyncio.run(run())
 
@@ -2790,6 +2807,47 @@ def test_a_connect_with_a_password_asks_to_dial_through_our_id_server_by_default
                         raise AssertionError("a PC not ours was joined unasked")
             finally:
                 desks_module.SECRETS, adhoc.answers = secrets_dir, answers
+    asyncio.run(run())
+
+
+def test_an_accept_whose_login_is_refused_ends_the_connect_request_and_one_whose_pc_is_unreached_leaves_it_open() -> None:
+    import rigdesk
+    from core.sdk.attention import ThenSpent
+    from core.sdk.model import Refused
+    from rigdesk.desks import NotLoggedIn
+
+    async def run() -> None:
+        dropped: list[str] = []
+        failures: list[Exception] = [NotLoggedIn("105517719, reached through RustDesk's public server, refused the login: Wrong Password", "refused"),
+                                     DeskRefused("105517719 could not be reached through RustDesk's public server: no PC with the ID has registered")]
+
+        class Fake:
+            def connect_dropped(self, ask: str) -> None:
+                dropped.append(ask)
+
+            async def connect_approved(self, *_args: object, **_kwargs: object) -> object:
+                raise failures.pop(0)
+
+        async def identity(_seat: SeatId) -> SimpleNamespace:
+            return SimpleNamespace(agent="a1", label="A")
+
+        async def closed(_seats: object) -> dict:
+            return {}
+        host = SimpleNamespace(live=lambda _kind: Fake(), roster=SimpleNamespace(identity=identity, closed=closed))
+        asked = {"graph": "g", "node": "n", "op_id": "desk-1", "given": {"agent": "a1", "graph": "g", "id": "105517719", "ask": "desk-1"}, "choice": "accept"}
+        try:
+            await rigdesk._connect_confirmed(host, asked)  # type: ignore[arg-type]
+        except ThenSpent as spent:
+            assert "Wrong Password" in spent.rendered and dropped == ["desk-1"], (spent.rendered, dropped)
+        else:
+            raise AssertionError("a refused login did not end the request")
+        try:
+            await rigdesk._connect_confirmed(host, asked)  # type: ignore[arg-type]
+        except ThenSpent:
+            raise AssertionError("an unreached PC ended the request") from None
+        except Refused as passing:
+            assert "no PC with the ID has registered" in passing.rendered and dropped == ["desk-1"], (passing.rendered, dropped)
+
     asyncio.run(run())
 
 

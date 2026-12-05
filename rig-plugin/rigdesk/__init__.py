@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
-from core.sdk.attention import Confirmed, Then, Titled
+from core.sdk.attention import Confirmed, Then, ThenSpent, Titled
 from core.sdk.base import as_object, JsonObject, new_id, now_ms, View
 from core.sdk.contrib import ContributionDescriptor, RouteContribution, ToolBranch
 from core.sdk.host import Live, mcp_capability, plugin_capability, PluginHost, provider, Provision, RigReach
@@ -25,7 +25,7 @@ from core.sdk.tools import (Answer, BranchTool, Call, gloss_of, ImageContent, Se
                             ToolInput, UpstreamSchema)
 
 from . import adhoc, knocks, prompts
-from .desks import CALL_LIMIT_S, CONNECT_ASK_S, ID, MCP_CALL_LIMIT_S, NATIVE, REPORTED, SHELL_LIMIT_S, ConnectAsk, DeniedByPerson, Desks, DeskRefused, Grantee, InviteAsk, Held, PhoneAsk, NotLoggedIn, PcEntry, PcServer, RigdeskSettings, ShellLevel, SECRETS, failure, secret_files
+from .desks import CALL_LIMIT_S, CONNECT_ASK_S, ID, MCP_CALL_LIMIT_S, NATIVE, REPORTED, SHELL_LIMIT_S, ConnectAsk, DeniedByPerson, Desks, DeskRefused, Grantee, InviteAsk, Held, PasswordGone, PhoneAsk, NotLoggedIn, PcEntry, PcServer, RigdeskSettings, ShellLevel, SECRETS, failure, secret_files
 from .health import figures_json, series
 from .shots import inline
 from .desks import PcName as DeskName
@@ -239,7 +239,7 @@ async def _invite_confirmed(host: PluginHost, asked: Confirmed) -> str:
     seat = SeatId(GraphName(asked["graph"]), NodeId(asked["node"]))
     identity = await host.roster.identity(seat)
     if identity is None or identity.agent != given["agent"] or seat in await host.roster.closed((seat,)):
-        raise Refused(REFUSED, f"the invite to {given['pc']} was not claimed: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
+        raise ThenSpent(REFUSED, f"the invite to {given['pc']} was not claimed: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
     try:
         held = await host.live(Desks).join(given["link"], given["agent"], given["graph"], seat.node, identity.label, approved=True)
     except DeskRefused as refused:
@@ -304,9 +304,17 @@ async def _connect_confirmed(host: PluginHost, asked: Confirmed) -> str:
     identity = await host.roster.identity(seat)
     if identity is None or identity.agent != given["agent"] or seat in await host.roster.closed((seat,)):
         desks.connect_dropped(given["ask"])
-        raise Refused(REFUSED, f"{given['id']} was not dialed: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
+        raise ThenSpent(REFUSED, f"{given['id']} was not dialed: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
     try:
         held, reached = await desks.connect_approved(given["ask"], given["agent"], given["graph"], seat.node, identity.label, always=asked.get("choice") == "always")
+    except PasswordGone as gone:
+        raise ThenSpent(REFUSED, f"{gone}") from gone
+    except NotLoggedIn as unlogged:
+        if unlogged.password != "refused":
+            raise Refused(REFUSED, f"{unlogged}") from unlogged
+        # A login the PC refused does not take on a redial with the same password: the request ends, and the password goes with it.
+        desks.connect_dropped(given["ask"])
+        raise ThenSpent(REFUSED, f"{unlogged}; the agent can desk/connect again with the right password") from unlogged
     except DeskRefused as refused:
         raise Refused(REFUSED, f"{refused}") from refused
     except (aiohttp.ClientError, TimeoutError, OSError) as failed:
@@ -571,7 +579,7 @@ async def _request_confirmed(host: PluginHost, asked: Confirmed) -> str:
         seat = SeatId(GraphName(asked["graph"]), NodeId(asked["node"]))
         identity = await host.roster.identity(seat)
         if identity is None or identity.agent != given["agent"] or seat in await host.roster.closed((seat,)):
-            raise Refused(REFUSED, f"nothing was done on {given['pc']}: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
+            raise ThenSpent(REFUSED, f"nothing was done on {given['pc']}: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
         if device is None:
             prompts.end(desks, ask)
         if asked.get("choice") == "always":
