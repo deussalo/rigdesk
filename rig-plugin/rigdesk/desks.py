@@ -250,6 +250,10 @@ class DeniedByPerson(DeskRefused):
     """The person at the PC dismissed the request on the device while the operator's Accept was logging in: their no wins, and the login is not used."""
 
 
+class PasswordGone(DeskRefused):
+    """An Accept of a desk/connect after Rig dropped its password: no later Accept can dial it, so the operator's request is withdrawn."""
+
+
 class RedirectRefused(DeskRefused, aiohttp.ClientError):
     """A PC or bridge answered a request carrying its token with a redirect. A ClientError too, so every caller that handles an unreachable PC handles it."""
 
@@ -2066,14 +2070,15 @@ class Desks:
             asked.expiry.cancel()
 
     async def connect_approved(self, ask: str, agent: str, graph: str, node: str, title: str) -> tuple[Held, str]:
-        """The operator's Accept: the asked desk/connect dials out now, with the password held for it."""
-        asked = self._asked.pop(ask, None)
+        """The operator's Accept: the asked desk/connect dials out now, with the password held for it. The password stays held until a dial
+        succeeds or the request lapses, so an Accept after a failed dial dials again."""
+        asked = self._asked.get(ask)
         if asked is None:
-            raise DeskRefused(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as the request went unanswered for {CONNECT_ASK_S // 60} "
-                              "minutes or Rig restarted. The agent can desk/connect again.")
-        if asked.expiry is not None:
-            asked.expiry.cancel()
-        return await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
+            raise PasswordGone(f"nothing was dialed: Rig no longer holds the password for this desk/connect, as the request went unanswered for {CONNECT_ASK_S // 60} "
+                               "minutes or Rig restarted. The agent can desk/connect again.")
+        joined = await self.connect(asked.target, asked.password, agent, graph, node, title, approved=True)
+        self.connect_dropped(ask)
+        return joined
 
     async def _connect_lapsed(self, ask: str, seat: SeatId) -> None:
         await asyncio.sleep(CONNECT_ASK_S)

@@ -650,7 +650,7 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
     import os
     import stat
     from rigdesk import adhoc, desks as desks_module
-    from rigdesk.desks import ConnectAsk, DeskRefused, RigdeskSettings
+    from rigdesk.desks import ConnectAsk, DeskRefused, PasswordGone, RigdeskSettings
 
     async def run() -> None:
         with tempfile.TemporaryDirectory() as state:
@@ -683,15 +683,25 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
                     raise AssertionError("a refused login joined")
                 try:
                     await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+                except PasswordGone:
+                    raise AssertionError("a failed dial dropped the password its request still holds") from None
                 except DeskRefused as refused:
                     again = str(refused)
                 else:
-                    raise AssertionError("an approval joined twice")
+                    raise AssertionError("a refused login joined")
+                desks.connect_dropped("desk-1")
+                try:
+                    await desks.connect_approved("desk-1", "a1", "g", "n", "A")
+                except PasswordGone as refused:
+                    gone = str(refused)
+                else:
+                    raise AssertionError("an Accept after the password was dropped did not refuse as spent")
             finally:
                 desks_module.SECRETS, adhoc.answers = secrets_dir, answers
             assert "public server" in said and "refused the login: Wrong Password" in said and "hunter2" not in said, said
-            assert dialed.read_text().count("--login-id") == 1, dialed.read_text()
-            assert "nothing was dialed" in again, again
+            assert "refused the login: Wrong Password" in again, again
+            assert dialed.read_text().count("--login-id") == 1 and dialed.read_text().count("--id-server") == 2, dialed.read_text()
+            assert "nothing was dialed" in gone, gone
             assert os.listdir(Path(state) / "secrets") == [] and desks.entries() == () and desks.held_by("a1", "g") is None
 
     asyncio.run(run())
