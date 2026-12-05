@@ -222,3 +222,4 @@ jobs:
             target/release/rigdesk-bridge
 # proof2 rebuild on 3a85f35e7
 # rebuild on 323481211
+# rebuild on e1aee0ce8
