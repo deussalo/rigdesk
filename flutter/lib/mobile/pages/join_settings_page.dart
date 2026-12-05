@@ -229,21 +229,36 @@ class _JoinSettingsPageState extends State<JoinSettingsPage> {
 const kRigJoinDefaultSet = 'rig-join-default-set';
 const kRigJoinDefaultWas = 'rig-join-default-was';
 
-/// Once per install on Android: a phone set to password-only gets Both, since Rig's ID-only join needs a tap.
-/// The previous value stays in kRigJoinDefaultWas until the person dismisses the Share screen's card.
+/// Once per install on Android: a phone set to password-only gets Both, since Rig's ID-only join needs a tap, and the Share
+/// screen's card says who can join now. Builds before 323481211 pinned approve-mode to password, so every Android phone ran
+/// password-only whatever it stored. An upgraded phone that stored Both moves to Both silently, and its stored value cannot
+/// tell it from a new install, so every install of this build shows the card once. kRigJoinDefaultWas holds the effective
+/// previous value until the person dismisses the card.
 Future<void> rigJoinDefaultOnce() async {
   if (!isAndroid) return;
   if (bind.mainGetLocalOption(key: kRigJoinDefaultSet) == 'Y') return;
   await bind.mainSetLocalOption(key: kRigJoinDefaultSet, value: 'Y');
   if (isOptionFixed(kOptionApproveMode)) return;
-  final mode = await bind.mainGetOption(key: kOptionApproveMode);
-  if (mode != 'password') return;
-  await bind.mainSetLocalOption(key: kRigJoinDefaultWas, value: mode);
-  await gFFI.serverModel.setApproveMode(defaultOptionApproveMode);
-  await gFFI.serverModel.updatePasswordModel();
+  if (await bind.mainGetOption(key: kOptionApproveMode) == 'password') {
+    await gFFI.serverModel.setApproveMode(defaultOptionApproveMode);
+    await gFFI.serverModel.updatePasswordModel();
+  }
+  await bind.mainSetLocalOption(key: kRigJoinDefaultWas, value: 'password');
 }
 
-/// The Share screen's card after rigJoinDefaultOnce changed the setting: what it set, what it was, Change and OK.
+/// The card's sentence for the approve mode the phone runs now.
+String rigJoinNowSentence(String approveMode) {
+  switch (approveMode) {
+    case 'click':
+      return translate('Who can join is now Ask me each time: anyone with your ID can ask, and nothing joins without your tap.');
+    case 'password':
+      return translate('Who can join is With a password: only someone who types your password joins.');
+    default:
+      return translate('Who can join is now Both: anyone with your ID can ask, and nothing joins without your tap or your password.');
+  }
+}
+
+/// The Share screen's one-time card after rigJoinDefaultOnce: who can join now, Change and OK.
 class RigJoinDefaultNotice extends StatefulWidget {
   const RigJoinDefaultNotice({Key? key}) : super(key: key);
 
@@ -267,8 +282,7 @@ class _RigJoinDefaultNoticeState extends State<RigJoinDefaultNotice> {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(translate(
-              'Who can join is now Both: you tap to let someone in, or they type the password. It was ${joinChoiceLabel(was)}. Rig\'s join by ID alone needs your tap.')),
+          Text(rigJoinNowSentence(bind.mainGetOptionSync(key: kOptionApproveMode))),
           Row(mainAxisAlignment: MainAxisAlignment.end, children: [
             TextButton(
                 onPressed: () async {
