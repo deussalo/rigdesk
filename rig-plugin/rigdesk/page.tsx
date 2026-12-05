@@ -72,7 +72,9 @@ type Listener = {
   readonly checked_ms: number | null
 }
 type IdServer = { readonly host: string; readonly listeners: readonly Listener[]; readonly install: string | null; readonly install_why: string | null }
-type PcsView = { readonly pcs: readonly PcRow[]; readonly id_server: IdServer | null; readonly for_fleet: boolean }
+/** A device the operator chose Always allow for on an agent's desk/connect with its password: who may desk/connect to it by RustDesk ID with no ask. */
+type IdGrant = { readonly id: string; readonly grantees: readonly Grant[] }
+type PcsView = { readonly pcs: readonly PcRow[]; readonly id_grants: readonly IdGrant[]; readonly id_server: IdServer | null; readonly for_fleet: boolean }
 type PcAdded = { readonly name: string; readonly entry: Readonly<Record<string, unknown>> }
 
 const INK: Readonly<Record<PcRow['state'], Ink>> = { up: 'live', connecting: 'hold', down: 'fault' }
@@ -605,6 +607,21 @@ function Adding({ server, taken, close }: { readonly server: IdServer; readonly 
   )
 }
 
+/** Each standing grant to a device by RustDesk ID, with its revoke: the agent's next desk/connect to the ID then asks again. */
+function IdGrants({ grants }: { readonly grants: readonly IdGrant[] }): ReactNode {
+  const labelOf = useGraphLabel()
+  return (
+    <BoardRows label="Always allowed by RustDesk ID">
+      {grants.flatMap(each => each.grantees.map(grantee => (
+        <BoardBar key={`${each.id} ${grantee.grantee}`} apart={<Action label="revoke" tone="outlined" pending="revoking…" onInvoke={assigning(`id-${each.id}`, grantee.grantee, false)} />}>
+          <span>{each.id}</span>
+          {grantee.agent_id !== null && grantee.graph !== null ? <Link href={href('agent', { graph: grantee.graph, agent: grantee.agent_id })}>{grantee.label}</Link> : <span>{grantLabel(grantee, labelOf)}</span>}
+        </BoardBar>
+      )))}
+    </BoardRows>
+  )
+}
+
 export function RigdeskPage(): ReactNode {
   const read = useRead<PcsView>('pcs')
   const now = useNow()
@@ -613,6 +630,7 @@ export function RigdeskPage(): ReactNode {
   const view = valueOf(read)
   const pcs = (view?.pcs ?? []).toSorted(byStanding)
   const server = view?.id_server ?? null
+  const idGrants = view?.id_grants ?? []
   const up = pcs.filter(pc => pc.state === 'up').length
   const rows = (
     <BoardRows label="PCs">
@@ -625,6 +643,7 @@ export function RigdeskPage(): ReactNode {
     <Board label="RigDesk" title="RigDesk" columns={COLUMNS}>
       {refused === null ? null : <Refusal refused={refused} />}
       {view === null && refused === null ? <Quiet waiting>reading…</Quiet> : null}
+      {idGrants.length === 0 ? null : <Headed title="Always allowed" summary="by RustDesk ID"><IdGrants grants={idGrants} /></Headed>}
       {server === null ? <>{rows}{none}</> : (
         <>
           <Headed title="PCs" summary={pcs.length === 0 ? null : `${String(up)} of ${String(pcs.length)} up`}

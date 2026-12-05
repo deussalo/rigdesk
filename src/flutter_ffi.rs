@@ -1195,11 +1195,16 @@ pub fn main_get_connect_status() -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut state = hbb_common::config::get_online_state();
-        if state > 0 || crate::rendezvous_mediator::is_direct_listening() {
-            state = 1;
-        }
-        serde_json::json!({ "status_num": state }).to_string()
+        // id_server: the ID server answered this device's last registration (its latency is recorded only on a reply), so it is
+        // registered there and reachable by ID. tailnet: the direct listener takes sessions on the tailnet, with no ID server.
+        // status_num stays 1 when either holds, so a tailnet-only phone is not left "connecting" forever.
+        let online = hbb_common::config::get_online_state();
+        let id_server = online > 0;
+        let tailnet = crate::rendezvous_mediator::is_direct_listening();
+        let state = if id_server || tailnet { 1 } else { online };
+        let host = config::Config::get_rendezvous_server();
+        let host = host.strip_suffix(&format!(":{}", config::RENDEZVOUS_PORT)).unwrap_or(&host).to_owned();
+        serde_json::json!({ "status_num": state, "id_server": id_server, "tailnet": tailnet, "host": host }).to_string()
     }
 }
 
@@ -3275,13 +3280,27 @@ pub mod server_side {
         jboolean::from(true)
     }
 
+    /// Whether the config may be read: its directory is set, so the first read loads the device's own.
+    fn config_located() -> bool {
+        !config::APP_DIR.read().unwrap().is_empty()
+    }
+
     /// RigDesk: this device's RustDesk ID, which Rig Assistant's hello names so Rig links the phone to its stock entry;
     /// empty while the config's directory is unknown, so the read never loads a config from nowhere.
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_rigOwnId(env: JNIEnv, _class: JClass) -> jstring {
-        let located = !config::APP_DIR.read().unwrap().is_empty();
-        let id = if located { config::Config::get_id() } else { String::new() };
+        let id = if config_located() { config::Config::get_id() } else { String::new() };
         env.new_string(id).unwrap_or_default().into_raw()
+    }
+
+    /// RigDesk: whether Rig Assistant's hello tells Rig that assigned agents join with no tap: the person's setting, and never
+    /// while the config's directory is unknown.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_rigOffersNoTap(_env: JNIEnv, _class: JClass) -> jboolean {
+        if !config_located() {
+            return jboolean::from(false);
+        }
+        jboolean::from(hbb_common::config::LocalConfig::get_option(base::rig_knock::ASSIGNED_NO_TAP) == "Y")
     }
 
     /// RigDesk: whether this phone listens for Rig's knock now (its direct server is up).

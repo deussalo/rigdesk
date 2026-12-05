@@ -29,7 +29,7 @@ On the PC, in RustDesk's settings:
 
 * Security → **Enable direct IP access** (port 21118), and **Use permanent password** with a password set, for
   unattended access; with no password kept in Rig, an agent joins only by the person's Allow (see `desk/request`);
-* the PC on your tailnet (Tailscale installed and signed in). No public RustDesk server is used.
+* the PC on your tailnet (Tailscale installed and signed in). No public RustDesk server is used, unless an agent's `desk/connect` asks for relay `"public"`.
 
 On the Rig host, put `rigdesk-bridge` on `PATH` (or name it as `bridge_bin`): CI builds it as the
 `rigdesk-bridge-linux-x64` artifact of the `stock` workflow. Keep the PC's password in a 0600 file, and a token of
@@ -41,9 +41,10 @@ your choosing for the local API in another (`POST /x/rigdesk/token` keeps one), 
                        "stock": {"peer": "front.<tailnet>.ts.net",
                                  "password_file": "~/.rig/rigdesk/front.password"}}}}
 
-A phone running RigDesk with Rig Assistant set up is asked `desk/request` in one tap (see `desk/request`) once its
-entry names `"login_id": "<the RustDesk ID the phone shows>"` in `stock`: Rig Assistant's link from the phone says the
-same ID, and that is how Rig knows the entry is that phone. Each stock PC's row on the RigDesk page, `desk/pcs` and
+A phone running RigDesk with Rig Assistant set up is asked `desk/request` in one tap (see `desk/request`), and linking
+needs no setting. The phone's Rig Assistant hello says the RustDesk ID its RigDesk shows and its own tailnet address. The
+entry whose `stock.peer` is that address is that phone. An entry may still name `"login_id"` or `"id"` outright, and
+that ID wins. Two phones saying one ID link neither: Rig does not guess. Each stock PC's row on the RigDesk page, `desk/pcs` and
 the `rigdesk.pc_one_tap` state say whether it is linked: `ready`, `assistant_offline` (the phone's Rig Assistant is not
 connected, so RigDesk on the phone is asked instead, seen only while its screen sharing is on) or `no_link_match`.
 
@@ -232,29 +233,49 @@ Known limits against a RigDesk PC:
   and dropped when the address stops answering. The bridge sends the server its token; a client's never passes.
   A phone's native tools are not RigDesk's: Rig Assistant, a module in the same Android app, serves them to the agent
   resident on the phone through Rig's rig-assistant plugin, with its own setup and no screen sharing needed.
-* `desk/connect(id, password, why)` — joins a PC by its RustDesk ID and password. One of our RigDesk PCs that answers
+* `desk/connect(id, why)` with no password — needs no approval in Rig before dialing; the device asks its own person. A phone
+  whose Rig Assistant hello says the ID gets one notification, and Rig files a card with Accept and Cancel. Any other device
+  gets a plain knock: a stock RustDesk shows its own click-to-accept prompt, and the card offers Cancel alone, as Rig
+  cannot answer that prompt. The first answer wins, and the other side is withdrawn. Rig's Accept knocks on the phone
+  under Rig's signature, vouched accepted in Rig. The phone lets that knock in with no tap only while its screen sharing
+  runs; with sharing off, Android lets only the person's tap start capture, so the notification stays up and the agent
+  is told so. The knock goes to the phone's own tailnet address first, then to our PCs on the tailnet that answer, then
+  to the ID server; a route that is not the device answers "Offline" and the next is tried. Each route gets a
+  `rigdesk-bridge --once` with no password, which dials nothing until Rig knocks.
+* `relay` picks the ID server a bare ID goes through after the tailnet, for both forms of `desk/connect`. `"private"`,
+  the default, is our own: `connect_server`, else `id_server`. With neither set, a bare ID goes over the tailnet alone,
+  and a device no route reaches is refused with a pointer to `"public"`. `"public"` is RustDesk's public server
+  (`adhoc.PUBLIC_HOST`), used only when the agent asks for it. The card names every route, in order, so the operator
+  sees a public server before anything is dialed through it. The tailnet routes come first either way.
+  Trust: the tailnet vouches for a phone's hello, since only the tailnet reaches Rig Assistant's socket and only the
+  operator's devices are on it. A false hello misplaces a notification and nothing more. The device dialed still checks
+  that the login names its own ID, and a phone admits a knock vouched accepted only for an ask its own person accepted,
+  or a knock vouched accepted in Rig only under Rig's pairing key, fetched from the `pair_key` route.
+* `desk/connect(id, password, why)` — joins a PC by its RustDesk ID and password, with no prompt on the device. One of our RigDesk PCs that answers
   under that ID joins at once; any other PC is dialed only once the operator accepts, and its password waits in memory
-  alone. Unanswered for 15 minutes, the request lapses: it is withdrawn and the agent is told. `id` is the ID alone,
+  alone. The ask offers Join once, Always allow and Deny. Always allow keeps the password for that ID and lets that
+  agent alone `desk/connect` to the ID again with no ask, with or without the password. The RigDesk page lists each such
+  grant under **Always allowed**, and its **revoke** takes effect on the agent's next call. Unanswered for 15 minutes, the request lapses: it is withdrawn and the agent is told. `id` is the ID alone,
   `ID@host[:port]?key=<key>` for a self-hosted ID server, or `ID@<tailnet address>[:port]` to dial the PC directly, with
   no ID server. Only an address in 100.64.0.0/10 or a `*.ts.net` name is dialed so, and a name must resolve to tailnet
   addresses alone, as a direct session has no RustDesk encryption of its own and relies on the tailnet's. The PC needs
   direct IP access on, on port 21118 unless the address says otherwise, and must show that ID. Known limits:
   * a request open when Rig restarts stays open, as nothing that would withdraw it outlives the restart; its password
     is gone, so a later Accept refuses and dials nothing;
-  * Accept dials through the ID server RigDesk's settings name at that moment: if `connect_server` changed after the
-    request was filed, that is not the server the request named.
+  * Accept dials through the relay the request named, on the ID server RigDesk's settings name at that moment: if
+    `connect_server` or `id_server` changed after the request was filed, that is not the server the request named.
 * `desk/join(link)` with a device's invite, `rigdesk://id.<RustDesk ID>/<grant>#<secret>` — the person at RigDesk on
-  Android made it, and it needs no password. The device needs an entry in Rig's settings with `stock.peer`, its tailnet
-  name or address, and `stock.login_id`, the RustDesk ID it shows. Rig dials only the entry declaring the link's ID, so with
-  `stock.peer` on the tailnet, the tailnet vouches for the node behind that address; a link can name any ID, and with no such entry nothing is
-  dialed. No other PC and no ID server is contacted. While the invite's session lives, that entry cannot be joined by another agent, since the device names one. The device must first show it holds the invite: its greeting carries a tag
+  Android made it, and it needs no password. Rig dials the one tailnet address it knows is the device:
+  the settings entry that is the device (see linking above), else the tailnet address the phone saying the link's ID
+  gives in its Rig Assistant hello. The tailnet vouches for the node behind that address; a link can name any ID, and
+  with neither nothing is dialed. No other PC and no ID server is contacted. While the invite's session lives, that entry cannot be joined by another agent, since the device names one. The device must first show it holds the invite: its greeting carries a tag
   keyed by the hash of the link's secret, over that connection's challenge and Rig's tailnet address. Without it, Rig sends nothing of the invite. The login then carries a signature by Rig's pairing key over the invite, that
   login's challenge and the agent Rig names. The device, which fetched the public half from the `pair_key` route, checks it, spends the invite on the
   first login that passes and confirms it with a second tag, without which Rig does not count the login as joined. So the first agent owns the session; the device shows that agent and can end it. The invite lapses
   after 15 minutes unclaimed. The person can instead make it for one agent, by its id on the device or from the agents
   that last used the PC in its tray; the device then refuses any other agent and the invite stays open. Known limits: a device requiring 2FA refuses invites, the session is the desktop only (no
   terminal), an invite spent on a login that then fails needs a new one, any tailnet peer that connects can see that an invite is open (not what it is), a join of the entry already waiting on the device's `/claim` when an invite starts is not refused, so both can then hold the device, and a wrong
-  `stock.login_id` is the operator's to catch: Rig has no record of its own that ties an ID to a device, and whoever holds the link and controls the address in that entry can make both tags.
+  link between an ID and a device is the operator's to catch: Rig ties an ID to a device only by what the phone's hello or the entry says, and whoever holds the link and controls that address can make both tags.
   A device's invite asks no Accept in Rig and goes past Rig's PC assignment: any agent given the link may join, as a device has no agent shell to guard. The
   device keeps the first pairing key it fetches. If Rig later answers with a different one, the kept key stays until the person at the device accepts the new one, which
   revokes any open invite and is logged there; only then can the new Rig redeem its invites.

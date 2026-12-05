@@ -2514,9 +2514,34 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 const RIGDESK_CONFIG: &str = include_str!("../res/rigdesk.json");
 
 pub fn load_custom_client() {
-    let data = serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(RIGDESK_CONFIG)
+    #[allow(unused_mut)]
+    let mut data = serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(RIGDESK_CONFIG)
         .expect("res/rigdesk.json is a JSON object");
+    #[cfg(target_os = "android")]
+    unpin_join_settings(&mut data);
     apply_custom_client(data);
+}
+
+/// On Android the person chooses who can join on the Share screen's Join settings page, so approve-mode and
+/// verification-method are not pinned there: a pinned option disables its control, and the old popup menu drew those items
+/// enabled while ignoring their taps. approve-mode then defaults to Both (empty), where the person's tap or a password lets
+/// someone in; verification-method keeps res/rigdesk.json's value as a default. A proved Rig knock gets in under any approve
+/// mode (rig_knock::may_authorize). Desktop RigDesk keeps both pinned.
+#[cfg(target_os = "android")]
+fn unpin_join_settings(data: &mut std::collections::HashMap<String, serde_json::Value>) {
+    let Some(serde_json::Value::Object(pinned)) = data.get_mut("override-settings") else {
+        return;
+    };
+    pinned.remove(keys::OPTION_APPROVE_MODE);
+    let Some(method) = pinned.remove(keys::OPTION_VERIFICATION_METHOD) else {
+        return;
+    };
+    let defaults = data
+        .entry("default-settings".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(defaults) = defaults {
+        defaults.insert(keys::OPTION_VERIFICATION_METHOD.to_owned(), method);
+    }
 }
 
 fn read_custom_client_advanced_settings(

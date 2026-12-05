@@ -164,7 +164,28 @@ object Link {
                 .put("read_only", spec.optJSONObject("annotations")?.optBoolean("readOnlyHint") ?: false))
         }
         return JSONObject().put("type", "hello").put("phone", phone).put("boot", boot).put("app", "RigDesk ${tools.version}")
-            .put("rustdesk_id", ownId()).put("tools", offered)
+            .put("rustdesk_id", ownId()).put("assigned_no_tap", assignedNoTap()).put("tailnet", tailnetAddress()).put("tools", offered)
+    }
+
+    /** The phone's own address on the tailnet, an IPv4 in Tailscale's 100.64.0.0/10, or empty: Rig dials a desk/connect by this phone's ID there.
+     *  Empty when Tailscale is off, or when two such addresses leave which one is ours unknown. */
+    private fun tailnetAddress(): String = try {
+        val found = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter { it.isUp }
+            .flatMap { it.inetAddresses.toList() }.filterIsInstance<java.net.Inet4Address>()
+            .filter { val octets = it.address; (octets[0].toInt() and 0xff) == 100 && (octets[1].toInt() and 0xc0) == 64 }
+            .map { it.hostAddress ?: "" }.filter { it.isNotEmpty() }.toSet()
+        found.singleOrNull() ?: ""
+    } catch (e: Throwable) {
+        Log.w(TAG, "tailnet address", e)
+        ""
+    }
+
+    /** The person's no-tap setting as RigDesk keeps it; off when it cannot be read, so Rig never counts on it wrongly. */
+    private fun assignedNoTap(): Boolean = try {
+        Host.assignedNoTap()
+    } catch (e: Throwable) {
+        Log.w(TAG, "assigned no-tap", e)
+        false
     }
 
     /** RigDesk's ID as Rig takes it, or empty: one Rig would refuse would cost the whole hello. */

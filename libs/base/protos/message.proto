@@ -105,6 +105,8 @@ message RigKnock {
   string agent_title = 3;
   string dialer = 4;  // The address Rig signed this for, its own on this connection.
   string ask = 5;  // Rig's ask the person accepted on Rig Assistant's notification; empty for a knock that asks the person here.
+  bool assigned = 6;  // The operator assigned this phone to the agent, for its desk/join; never with an ask.
+  bool rig_accepted = 7;  // The operator accepted this ask in Rig, for a desk/connect by ID alone; always with the ask, never with assigned.
 }
 
 message Terminal {

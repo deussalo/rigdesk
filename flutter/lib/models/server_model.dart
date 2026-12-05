@@ -11,6 +11,7 @@ import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
+import '../common/rigdesk.dart';
 import '../common/formatter/id_formatter.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
@@ -35,6 +36,10 @@ class ServerModel with ChangeNotifier {
   bool _showElevation = false;
   bool hideCm = false;
   int _connectStatus = 0; // Rendezvous Server status
+  // On Android: whether the ID server answered this device's registration, and whether the direct listener takes tailnet sessions.
+  bool _idServerReady = false;
+  bool _tailnetReady = false;
+  String _idServerHost = '';
   String _verificationMethod = "";
   String _temporaryPasswordLength = "";
   bool _allowNumericOneTimePassword = false;
@@ -69,6 +74,10 @@ class ServerModel with ChangeNotifier {
   bool get showElevation => _showElevation;
 
   int get connectStatus => _connectStatus;
+  /// The ID server answered: this device is registered there, so it is reachable by ID and Change ID works.
+  bool get idServerReady => _idServerReady;
+  bool get tailnetReady => _tailnetReady;
+  String get idServerHost => _idServerHost;
 
   String get verificationMethod {
     final index = [
@@ -108,6 +117,8 @@ class ServerModel with ChangeNotifier {
 
   setApproveMode(String mode) async {
     await bind.mainSetOption(key: kOptionApproveMode, value: mode);
+    // Rig Assistant's hello says whether assigned agents join with no tap, which password-only turns off.
+    if (isAndroid) gFFI.invokeMethod(kRigHelloAgain);
     /*
     if (mode != 'password') {
       await bind.mainSetOption(
@@ -153,8 +164,17 @@ class ServerModel with ChangeNotifier {
       final connectionStatus =
           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
       final statusNum = connectionStatus['status_num'] as int;
-      if (statusNum != _connectStatus) {
+      final idServer = connectionStatus['id_server'] as bool? ?? statusNum > 0;
+      final tailnet = connectionStatus['tailnet'] as bool? ?? false;
+      final host = connectionStatus['host'] as String? ?? '';
+      if (statusNum != _connectStatus ||
+          idServer != _idServerReady ||
+          tailnet != _tailnetReady ||
+          host != _idServerHost) {
         _connectStatus = statusNum;
+        _idServerReady = idServer;
+        _tailnetReady = tailnet;
+        _idServerHost = host;
         notifyListeners();
       }
 
@@ -544,13 +564,13 @@ class ServerModel with ChangeNotifier {
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             _clients[index].rigJoined = client.rigJoined;
-            _clients[index].rigJoinedHow = client.rigJoinedHow;
+            _clients[index].rigJoinedSaid = client.rigJoinedSaid;
             notifyListeners();
             return;
           }
           _clients[index].authorized = true;
           _clients[index].rigJoined = client.rigJoined;
-          _clients[index].rigJoinedHow = client.rigJoinedHow;
+          _clients[index].rigJoinedSaid = client.rigJoinedSaid;
           _clients[index].privacyMode = client.privacyMode;
         }
       } else {
@@ -845,7 +865,7 @@ class Client {
   bool incomingVoiceCall = false;
   // RigDesk: "<agent> joined" and how ("your Accept on this phone") on Android once a Rig session is in, else empty.
   String rigJoined = "";
-  String rigJoinedHow = "";
+  String rigJoinedSaid = "";
 
   RxInt unreadChatMessageCount = 0.obs;
 
@@ -879,7 +899,7 @@ class Client {
     inVoiceCall = json['in_voice_call'];
     incomingVoiceCall = json['incoming_voice_call'];
     rigJoined = json['rig_joined'] ?? '';
-    rigJoinedHow = json['rig_joined_how'] ?? '';
+    rigJoinedSaid = json['rig_joined_said'] ?? '';
   }
 
   Map<String, dynamic> toJson() {

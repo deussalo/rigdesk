@@ -333,7 +333,8 @@ impl Link {
     }
 
     /// With no password saved, only a connection the person at the PC allowed carries a session; once the person closed one, nothing
-    /// does until Rig is let in again.
+    /// does until Rig is let in again. An ad-hoc join by ID alone (`--once` with neither password nor invite) dials nothing
+    /// itself: its one session is the connection a knock got allowed, and the bridge exits when that session ends.
     fn may_dial(&self) -> bool {
         if self.closed_by_person.load(Ordering::SeqCst) {
             if !self.shared.claimed() {
@@ -341,7 +342,10 @@ impl Link {
             }
             self.closed_by_person.store(false, Ordering::SeqCst);
         }
-        !self.password.is_empty() || self.once.load(Ordering::SeqCst) || self.carried.load(Ordering::SeqCst) || self.adopted.lock().unwrap().is_some()
+        !self.password.is_empty()
+            || (self.once.load(Ordering::SeqCst) && self.invite.get().is_some())
+            || self.carried.load(Ordering::SeqCst)
+            || self.adopted.lock().unwrap().is_some()
     }
 
     pub async fn run(self: Arc<Self>) {
@@ -652,7 +656,10 @@ impl Link {
         let accepted = self.signs_for.lock().unwrap().clone();
         let (owner, ask) = accepted.or_else(|| self.shared.standing().owner.map(|owner| (owner, String::new())))?;
         match crate::invite::read_key(key_file) {
-            Ok((_, key)) => Some(crate::knock::signed(&key, &owner.agent_id, &owner.title, &ask, &self.username, hash, dialer)),
+            Ok((_, key)) => {
+                let vouch = if ask.is_empty() { base::rig_knock::Vouch::Nothing } else { base::rig_knock::Vouch::Accepted(ask) };
+                Some(crate::knock::signed(&key, &owner.agent_id, &owner.title, &vouch, &self.username, hash, dialer))
+            }
             Err(e) => {
                 log::warn!("the password login goes without Rig's signature: {e}");
                 None
@@ -1171,7 +1178,7 @@ mod tests {
         assert_eq!((knock.agent_id.as_str(), knock.ask.as_str()), ("agent_a", "desk_1"));
         let signature = sign::Signature::from_bytes(&knock.signature).unwrap();
         let signed = base::rig_knock::Login { device: &login.username, salt: "s", challenge: "c", nonce: b"nonce", dialer };
-        assert!(sign::verify_detached(&signature, &signed.message("agent_a", "Builder", "desk_1"), &public));
+        assert!(sign::verify_detached(&signature, &signed.message("agent_a", "Builder", &base::rig_knock::Vouch::Accepted("desk_1".into())), &public));
         assert!(link.signs_for.lock().unwrap().is_none(), "the Accept's agent is not carried into a later login");
 
         let (addr, logins) = signing_phone().await;
@@ -1248,6 +1255,18 @@ mod tests {
         let mut msg = Message::new();
         msg.mut_login_response().set_peer_info(PeerInfo { hostname: "phone".into(), ..Default::default() });
         msg
+    }
+
+    #[test]
+    fn a_join_by_id_alone_dials_nothing_until_a_knock_is_allowed() {
+        let shared = Arc::new(rigdesk_agent::Shared::new(rigdesk_agent::Events::new(8)));
+        let link = Link::new(Route::direct("100.64.0.9"), String::new(), "Rig agent".into(), shared.clone());
+        link.set_once();
+        assert!(!link.may_dial() && !link.wanted(), "no password and no invite: only the knock's allowed connection is the session");
+        let with_password = Link::new(Route::direct("100.64.0.9"), "pw".into(), "Rig agent".into(), shared);
+        with_password.set_once();
+        assert!(with_password.may_dial(), "a password join dials at once");
+        assert!(invited_link("100.64.0.9", "id-alone").may_dial(), "an invite join dials at once");
     }
 
     #[test]

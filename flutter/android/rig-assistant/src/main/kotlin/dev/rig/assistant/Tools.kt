@@ -52,8 +52,11 @@ class Tools(private val ctx: Context) {
     private var speaking = false
     private var bubbleText = ""
 
+    /** The app's version and its build, as "1.5.1 (1042)": CI gives each run's APK its own versionCode. */
     val version: String = try {
-        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+        val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        val code = if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        "${info.versionName ?: "?"} ($code)"
     } catch (e: Exception) {
         "?"
     }

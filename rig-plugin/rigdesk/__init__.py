@@ -24,7 +24,7 @@ from core.sdk.routes import endpoint, NoParams, Params, Request
 from core.sdk.tools import (Answer, BranchTool, Call, gloss_of, ImageContent, SecretArg, TextContent, TOOL_LIMIT_S, ToolAnswer, ToolContent, ToolDef,
                             ToolInput, UpstreamSchema)
 
-from . import adhoc, prompts
+from . import adhoc, knocks, prompts
 from .desks import CALL_LIMIT_S, CONNECT_ASK_S, ID, MCP_CALL_LIMIT_S, NATIVE, REPORTED, SHELL_LIMIT_S, ConnectAsk, DeniedByPerson, Desks, DeskRefused, Grantee, InviteAsk, Held, PhoneAsk, NotLoggedIn, PcEntry, PcServer, RigdeskSettings, ShellLevel, SECRETS, failure, secret_files
 from .health import figures_json, series
 from .shots import inline
@@ -44,7 +44,7 @@ PC_SHELL_CODES: dict[str, HTTPStatus] = {"shell_off": HTTPStatus.FORBIDDEN, "she
 
 
 NO_SESSION = ("you hold no RigDesk session. To join a PC, call desk/join(pc) for one assigned to you (desk/pcs lists every PC and which are yours), "
-              "desk/join(link) with a share link from the human at the PC, desk/connect(id, password) with its RustDesk ID and its permanent or one-time password, "
+              "desk/join(link) with a share link from the human at the PC, desk/connect(id) with its RustDesk ID, and its password if you were given one, "
               "or desk/request(pc, why) to ask the operator.")
 
 
@@ -56,6 +56,10 @@ def _unshared(desks: Desks, agent: str, graph: str, words: str = NO_SESSION) -> 
 
 REQUEST_CONFIRMED = Provision("rigdesk.request_confirmed", TypeAdapter(Confirmed), TypeAdapter(str))
 CONNECT_CONFIRMED = Provision("rigdesk.connect_confirmed", TypeAdapter(Confirmed), TypeAdapter(str))
+KNOCK_CONFIRMED = Provision(knocks.KNOCK_CONFIRMED, TypeAdapter(Confirmed), TypeAdapter(str))
+# A desk/connect with a password: "always" joins and keeps the password, so that agent's later desk/connect to the ID joins with no ask.
+CONNECT_CHOICES = Choices(choices=(Choice(id="accept", label="Join once", tone="allow"), Choice(id="always", label="Always allow", tone="allow"),
+                                   Choice(id="deny", label="Deny", tone="deny")), safe_choice="deny")
 INVITE_CONFIRMED = Provision("rigdesk.invite_confirmed", TypeAdapter(Confirmed), TypeAdapter(str))
 # A RigDesk PC's ask: "always" joins and grants that agent the PC, so its later desk/request or desk/join(pc) joins with no ask.
 RIGDESK_CHOICES = Choices(choices=(Choice(id="accept", label="Join once", tone="allow"), Choice(id="always", label="Always allow", tone="allow"),
@@ -109,10 +113,14 @@ class ConnectInput(ToolInput):
     id: str = Field(min_length=6, max_length=400, description="The PC's RustDesk ID as the operator gave it: the digits it shows (spaces allowed); "
                                                               "ID@host?key=<key> for a PC on a self-hosted ID server; ID@<tailnet address>[:port] to dial a PC directly over the tailnet "
                                                               "(100.64.0.0/10 or a *.ts.net name, no key); or the ID one of our RigDesk PCs shows.")
-    password: SecretArg = Field(min_length=1, max_length=128, description="The PC's permanent password, or the one-time password it shows now, as the operator gave it. "
-                                                                    "Rig keeps it in a file only Rig's user reads while the session lives, and never repeats it.")
+    password: SecretArg | None = Field(default=None, min_length=1, max_length=128, description="The PC's permanent password, or the one-time password it shows now, as the operator "
+                                       "gave it; Rig keeps it in a file only Rig's user reads while the session lives, and never repeats it. Leave it out with none: the device's "
+                                       "person, or the operator in Rig, then lets you in for one session.")
     why: str = Field(min_length=1, max_length=1000, description="What you need the PC for, in a sentence or two: unless it is one of our RigDesk PCs, the operator "
                                                                 "reads it before deciding whether Rig dials it.")
+    relay: adhoc.Relay = Field(default="private", description="Which ID server a bare ID goes through after the tailnet: \"private\", Rig's own (the default); "
+                                                              "\"public\", RustDesk's public server, only when the PC is registered there and the operator said so. "
+                                                              "The operator's card names the server. The tailnet is tried first either way.")
 
 
 class RequestInput(ToolInput):
@@ -199,6 +207,12 @@ async def _ask_phone(desks: Desks, call: Call, asked: PhoneAsk, title: str) -> A
     prompts.start(desks, asked.pc, ask, call.contract.place.seat, agent, graph, title, yes="grant", password=asked.unlogged.password)
     if ask not in desks.prompts:
         return call.refused(REFUSED, f"{asked.unlogged}, and the person at {asked.pc} was not asked: an agent holds {asked.pc} now")
+    tap = await desks.one_tap(asked.pc)
+    if tap is not None and tap.no_tap:
+        return {"pc": asked.pc, "joined": False, "ask": ask,
+                "said": (f"Not joined yet: {asked.unlogged}, so {asked.pc} is knocked as assigned to you. Its person lets an assigned agent in with no tap "
+                         "while its screen sharing is on; with sharing off they are asked on the phone instead. Your next input says when the session is up, "
+                         "or that they denied it or it lapsed.")}
     return {"pc": asked.pc, "joined": False, "ask": ask,
             "said": (f"Not joined yet: {asked.unlogged}, so the person at {asked.pc} is asked on the phone, as your standing grant stands in for the operator "
                      "but not for them. Nothing is joined until they accept; your next input says when the session is up, or that they denied it or it lapsed.")}
@@ -239,10 +253,16 @@ async def _invite_confirmed(host: PluginHost, asked: Confirmed) -> str:
 async def _connect(desks: Desks, call: Call, given: ConnectInput) -> Answer:
     agent, graph, node = _who(call)
     title = await call.kernel.caller_title()
+    password = given.password.get_secret_value() if given.password is not None else await desks.granted_password(given.id, agent, graph)
+    if password is None:
+        try:
+            return await knocks.start(desks, new_id("desk"), given.id, given.why, agent, graph, call.contract.place.seat, title, call.kernel.activation_id, given.relay)
+        except Exception as failed:  # noqa: BLE001
+            return _refused(call, failed)
     try:
-        held, reached = await desks.connect(given.id, given.password.get_secret_value(), agent, graph, node, title)
+        held, reached = await desks.connect(given.id, password, agent, graph, node, title, relay=given.relay)
     except ConnectAsk as outside:
-        return await _ask_connect(desks, call, given, outside)
+        return await _ask_connect(desks, call, given, password, outside)
     except Exception as failed:  # noqa: BLE001
         return _refused(call, failed)
     return {"pc": held.pc, "joined": True, "reached": reached, "said": _connected_words(held.pc)}
@@ -253,18 +273,21 @@ def _connected_words(pc: str) -> str:
             f"{adhoc.IDLE_MS // 60_000} minutes pass without a desk call; a one-time password then works no more.")
 
 
-async def _ask_connect(desks: Desks, call: Call, given: ConnectInput, outside: ConnectAsk) -> Answer:
+async def _ask_connect(desks: Desks, call: Call, given: ConnectInput, password: str, outside: ConnectAsk) -> Answer:
     """A PC that is none of ours is dialed only once the operator accepts; its password waits in memory, never on disk, and nothing is dialed meanwhile."""
     agent, graph, _ = _who(call)
     seat, asked = call.contract.place.seat, new_id("desk")
     not_ours = f" (it is not {', '.join(outside.tried)})" if outside.tried else ""
     asks = f"Asks to connect to RustDesk ID {outside.target} through {outside.where}: {given.why.strip()}"
-    reason = (f"A PC that is none of our RigDesk PCs{not_ours}.\n\nAccept dials it now with the password the agent was given, for one session: until the agent leaves, the PC "
-              f"ends it, or {adhoc.IDLE_MS // 60_000} idle minutes pass; what the PC shows then reaches the agent. Deny dials nothing.")[:2000]
+    reason = (f"A PC that is none of our RigDesk PCs{not_ours}.\n\nJoin once dials it now with the password the agent was given, for one session: until the agent leaves, "
+              f"the PC ends it, or {adhoc.IDLE_MS // 60_000} idle minutes pass; what the PC shows then reaches the agent, and the device asks its person nothing. "
+              "Always allow does the same and keeps the password, so this agent's later desk/connect to this ID joins with no ask, until you revoke it on the "
+              "RigDesk page. Deny dials nothing.")[:2000]
     then = {"agent": agent, "graph": graph, "id": outside.target, "ask": asked}
-    desks.connect_asked(asked, given.id, given.password.get_secret_value(), agent, seat, (CONNECT_CONFIRMED.name, then))
+    desks.connect_asked(asked, given.id, password, agent, seat, (CONNECT_CONFIRMED.name, then), given.relay)
     try:
-        state = await desks.host.confirm(seat, asked, Titled(asks, reason), call.kernel.activation_id, Then(provision=CONNECT_CONFIRMED.name, given=then, operator_only=True))
+        state = await desks.host.confirm(seat, asked, Titled(asks, reason), call.kernel.activation_id, Then(provision=CONNECT_CONFIRMED.name, given=then, operator_only=True),
+                                         CONNECT_CHOICES)
     except BaseException:
         desks.connect_dropped(asked)
         raise
@@ -283,12 +306,24 @@ async def _connect_confirmed(host: PluginHost, asked: Confirmed) -> str:
         desks.connect_dropped(given["ask"])
         raise Refused(REFUSED, f"{given['id']} was not dialed: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
     try:
-        held, reached = await desks.connect_approved(given["ask"], given["agent"], given["graph"], seat.node, identity.label)
+        held, reached = await desks.connect_approved(given["ask"], given["agent"], given["graph"], seat.node, identity.label, always=asked.get("choice") == "always")
     except DeskRefused as refused:
         raise Refused(REFUSED, f"{refused}") from refused
     except (aiohttp.ClientError, TimeoutError, OSError) as failed:
         raise Refused(DOWN, f"{given['id']} could not be joined: {failure(failed)}") from failed
-    return f"The operator approved it, and you joined {held.pc} through {reached}. {_connected_words(held.pc)}"
+    kept = (" The operator allowed it always: your later desk/connect to this ID joins with no ask, with or without the password, until they revoke it."
+            if asked.get("choice") == "always" else "")
+    return f"The operator approved it, and you joined {held.pc} through {reached}. {_connected_words(held.pc)}{kept}"
+
+
+async def _knock_confirmed(host: PluginHost, asked: Confirmed) -> str:
+    """The operator's Accept of a desk/connect by ID alone: the phone is knocked on, vouched accepted in Rig, if its agent still stands at its seat."""
+    given = CONNECT_ASKED.validate_python(asked["given"])
+    seat = SeatId(GraphName(asked["graph"]), NodeId(asked["node"]))
+    identity = await host.roster.identity(seat)
+    if identity is None or identity.agent != given["agent"] or seat in await host.roster.closed((seat,)):
+        raise Refused(REFUSED, f"{given['id']} was not let in: {given['agent']} no longer stands at {seat.graph}/{seat.node}")
+    return await knocks.rig_accepted(host.live(Desks), given["ask"], given["agent"])
 
 
 async def _leave(desks: Desks, call: Call, _given: LeaveInput) -> Answer:
@@ -334,7 +369,7 @@ def _shell_words(desks: Desks, entry: PcEntry, agent: str, graph: str) -> str:
 
 def _reached_by(entry: PcEntry) -> str:
     if (joined := entry.get("adhoc")) is not None:
-        return f"desk/connect(id, password) only: joined by its RustDesk ID through {joined['via']}, and gone when that session ends"
+        return f"desk/connect(id) only: joined by its RustDesk ID through {joined['via']}, and gone when that session ends"
     if entry["stock"]:
         return "desk/request (join or assign), or a share link"
     switch = entry["join"]
@@ -368,7 +403,7 @@ async def _pcs(desks: Desks, call: Call, given: PcsInput) -> Answer:
         history = desks.history(given.pc)
         return {"pc": _pc_entry(desks, entry, agent, graph, mine), "sample": figures_json(history[-1]) if history else None}
     return {"pcs": [_pc_entry(desks, entry, agent, graph, mine) for entry in entries],
-            "said": "desk/join(pc) joins a PC assigned to you; desk/connect(id, password) joins any PC whose RustDesk ID and password you were given; desk/request(pc, why, kind) asks the operator to let you join one now or assign it to you. "
+            "said": "desk/join(pc) joins a PC assigned to you; desk/connect(id) joins any PC or phone whose RustDesk ID you were given, with its password if you have it; desk/request(pc, why, kind) asks the operator to let you join one now or assign it to you. "
                     "desk/shell(pc, command) runs a command on a PC whose shell you are allowed, with no session; desk/pcs(pc) gives its newest health sample."}
 
 
@@ -685,10 +720,12 @@ def _built(desks: Desks) -> tuple[ToolDef, ...]:
                                   "Given a RustDesk ID and password instead, call desk/connect.",
                     JoinInput, _join),
             _native(desks, "leave", "Leave the RigDesk PC you joined; its session ends.", LeaveInput, _leave),
-            _native(desks, "connect", "Join a PC by the RustDesk ID and password you were given (its permanent or one-time password): a stock RustDesk "
-                                      "PC on RustDesk's public server, one on a self-hosted server as ID@host?key=<key>, one on the tailnet as ID@<100.64.0.0/10 address or *.ts.net name>, or one of our RigDesk PCs by the ID it "
-                                      "shows. Nothing needs setting up in Rig or on the RigDesk page. One of our RigDesk PCs joins at once; any other PC is dialed only "
-                                      "once the operator approves, with why, and that decision arrives as your next input. You then own its session alone; desk/screenshot, click, type and the rest act there; desk/leave ends it.", ConnectInput, _connect,
+            _native(desks, "connect", "Join a PC or phone by the RustDesk ID you were given: over the tailnet, then through Rig's own ID server (relay \"private\", "
+                                      "the default) or RustDesk's public server (relay \"public\"), one on another self-hosted server as ID@host?key=<key>, one on the tailnet as ID@<100.64.0.0/10 address or *.ts.net name>, or a phone or RigDesk PC of ours by the "
+                                      "ID it shows. Nothing needs setting up in Rig. With no password, nothing needs approval to dial: the device asks its person (one tap on a "
+                                      "phone with Rig Assistant, RustDesk's own accept prompt on a PC), the operator can also accept a phone in Rig, and the answer arrives as "
+                                      "your next input. With the password you were given (permanent or one-time), one of ours joins at once and any other PC is dialed only once "
+                                      "the operator approves, with why. You then own its session alone; desk/screenshot, click, type and the rest act there; desk/leave ends it.", ConnectInput, _connect,
                     limit_s=CALL_LIMIT_S + 4 * adhoc.LOGIN_LIMIT_S),
             _native(desks, "pcs", "Every RigDesk PC in Rig: its client, whether it is up, whether it is assigned to you, who holds it now, whether you may run "
                                   "commands there, and its health; with pc, that PC's newest health sample in full.", PcsInput, _pcs, read_only=True),
@@ -879,8 +916,14 @@ class IdServerRow(View):
     install_why: str | None = Field(description="Why there is no install line.")
 
 
+class IdGrantRow(View):
+    id: str = Field(description="The device's RustDesk ID.")
+    grantees: tuple[GrantRow, ...] = Field(description="Who may desk/connect to it with no ask, by the operator's Always allow.")
+
+
 class PcsView(View):
     pcs: tuple[PcRow, ...]
+    id_grants: tuple[IdGrantRow, ...] = Field(description="The standing grants to devices by RustDesk ID; revoking one takes effect on the agent's next desk/connect.")
     id_server: IdServerRow | None = Field(description="Our RustDesk ID server and its health; null with no id_server set.")
     for_fleet: bool = Field(description="desk/* is open to every agent; when false, an agent assigned a PC also needs desk among its mcp_servers.")
 
@@ -913,13 +956,15 @@ async def get_pcs(request: Request[NoParams]) -> PcsView:
     host = request.host()
     desks = host.live(Desks)
     rows = desks.pcs()
-    named: set[str] = {each for row in rows for each in (*row["assigned"], *desks.shell_granted(row["name"]))}
+    by_id = desks.id_grants()
+    named: set[str] = {each for row in rows for each in (*row["assigned"], *desks.shell_granted(row["name"]))} | {each for held in by_id.values() for each in held}
     labels = {grantee: await _grant_row(host, grantee) for grantee in named}
 
     def shell(row: dict[str, Any]) -> dict[str, Any] | None:
         kept = row["shell"]
         return None if kept is None else kept | {"granted": tuple(ShellGrantRow(**labels[grantee].model_dump(), level=level) for grantee, level in kept["granted"].items())}
     return PcsView(pcs=tuple(PcRow.model_validate(row | {"assigned": tuple(labels[each] for each in row["assigned"]), "shell": shell(row)}) for row in rows),
+                   id_grants=tuple(IdGrantRow(id=rustdesk_id, grantees=tuple(labels[each] for each in held)) for rustdesk_id, held in sorted(by_id.items())),
                    id_server=await asyncio.to_thread(_id_server_row, desks), for_fleet=desks.for_fleet)
 
 
@@ -984,10 +1029,15 @@ class AssignDone(View):
 
 @endpoint(AssignParams, OPERATOR)
 async def post_assign(request: Request[AssignParams]) -> AssignDone | RefusedOutcome:
-    """Gives or takes away one standing grant to a stock PC: to any agent, or every agent in a graph."""
+    """Gives or takes away one standing grant to a stock PC: to any agent, or every agent in a graph. A grant to a device by RustDesk ID, pc
+    id-<ID>, is only taken away here: the operator gives one with Always allow on a desk/connect, which brings its password."""
     body = request.params.body
     desks = request.host().live(Desks)
     try:
+        if body.pc.startswith("id-") and body.pc not in desks.entries_named():
+            if body.granted:
+                return request.refused(REFUSED, f"a standing grant to {body.pc} comes from Always allow on an agent's desk/connect with its password, not from here")
+            return AssignDone(changed=await desks.ungrant_id(body.pc.removeprefix("id-"), body.grantee))
         changed = await (desks.assign if body.granted else desks.unassign)(body.pc, body.grantee)
     except DeskRefused as refused:
         return request.refused(REFUSED, str(refused))
@@ -1197,6 +1247,7 @@ CONTRIBUTION = ContributionDescriptor(
                    SYSTEM_NOT_GRANTED: HTTPStatus.FORBIDDEN, **{f"{ID}.{code}": status for code, status in PC_SHELL_CODES.items()}},
     secret_files=lambda host: secret_files(host.settings(RigdeskSettings)),
     provisions=(provider(REQUEST_CONFIRMED, _request_confirmed), provider(CONNECT_CONFIRMED, _connect_confirmed), provider(INVITE_CONFIRMED, _invite_confirmed),
+                provider(KNOCK_CONFIRMED, _knock_confirmed),
                 provider(prompts.PHONE_JOIN, prompts.phone_said)),
     routes=(RouteContribution("GET", "pcs", get_pcs), RouteContribution("GET", "session", get_session), RouteContribution("POST", "token", post_token),
             RouteContribution("POST", "viewer", post_viewer), RouteContribution("POST", "assign", post_assign),

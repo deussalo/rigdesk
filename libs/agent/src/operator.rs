@@ -93,21 +93,31 @@ pub struct Offer {
     /// The person already accepted this ask on Rig Assistant's notification: the knock names it, so the phone lets it in
     /// with no second Allow.
     pub accepted: bool,
+    /// The operator assigned this PC to the agent, and this is its desk/join: the knock says so under Rig's signature, and a
+    /// phone whose person allows it lets the agent in with no tap. Never with accepted.
+    pub assigned: bool,
+    /// The operator accepted this ask in Rig, for a desk/connect by the device's ID alone: the knock says so under Rig's
+    /// signature, and a phone lets it in with no tap while its screen sharing runs. Never with accepted or assigned.
+    pub rig_accepted: bool,
 }
 
-/// The offer in an `/offer` body: `{agent, ask, nonce, accepted?}`.
+/// The offer in an `/offer` body: `{agent, ask, nonce, accepted?, assigned?, rig_accepted?}`.
 pub fn offer_request(body: &Value) -> Result<Offer, String> {
     let (owner, ask) = request(body)?;
     let nonce = body.get("nonce").and_then(Value::as_str).filter(|nonce| nonce.len() >= 16).ok_or("offer wants a nonce of 16 characters or more")?;
     if ask.is_empty() {
         return Err("offer wants the ask it is for".into());
     }
-    let accepted = match body.get("accepted") {
-        None => false,
-        Some(Value::Bool(accepted)) => *accepted,
-        Some(_) => return Err("offer's accepted is true or false".into()),
+    let flag = |name: &str| match body.get(name) {
+        None => Ok(false),
+        Some(Value::Bool(set)) => Ok(*set),
+        Some(_) => Err(format!("offer's {name} is true or false")),
     };
-    Ok(Offer { owner, ask, nonce: nonce.to_string(), accepted })
+    let (accepted, assigned, rig_accepted) = (flag("accepted")?, flag("assigned")?, flag("rig_accepted")?);
+    if [accepted, assigned, rig_accepted].into_iter().filter(|set| *set).count() > 1 {
+        return Err("an offer is accepted on the phone, accepted in Rig or assigned: one of them at most".into());
+    }
+    Ok(Offer { owner, ask, nonce: nonce.to_string(), accepted, assigned, rig_accepted })
 }
 
 /// The agent a `/login` is for and the operator's ask, from its body when Rig sends one: `{agent, ask}` as `/join`'s.
@@ -260,6 +270,36 @@ mod tests {
         assert!(offer_request(&accepted).unwrap().accepted);
         accepted["accepted"] = "yes".into();
         assert!(offer_request(&accepted).is_err());
+    }
+
+    #[test]
+    fn an_offer_says_whether_its_agent_is_assigned_the_pc_and_never_also_accepted() {
+        let body = serde_json::json!({"agent": {"id": "a1", "title": "Helper", "graph": "g"}, "ask": "desk_1", "nonce": "0123456789abcdef"});
+        assert!(!offer_request(&body).unwrap().assigned);
+        let mut assigned = body.clone();
+        assigned["assigned"] = true.into();
+        let offer = offer_request(&assigned).unwrap();
+        assert!(offer.assigned && !offer.accepted);
+        let mut both = assigned.clone();
+        both["accepted"] = true.into();
+        assert!(offer_request(&both).is_err(), "accepted and assigned together");
+        assigned["assigned"] = 1.into();
+        assert!(offer_request(&assigned).is_err());
+    }
+
+    #[test]
+    fn an_offer_says_whether_the_operator_accepted_it_in_rig_and_never_with_another_vouch() {
+        let body = serde_json::json!({"agent": {"id": "a1", "title": "Helper", "graph": "g"}, "ask": "desk_1", "nonce": "0123456789abcdef"});
+        assert!(!offer_request(&body).unwrap().rig_accepted);
+        let mut in_rig = body.clone();
+        in_rig["rig_accepted"] = true.into();
+        let offer = offer_request(&in_rig).unwrap();
+        assert!(offer.rig_accepted && !offer.accepted && !offer.assigned);
+        for other in ["accepted", "assigned"] {
+            let mut both = in_rig.clone();
+            both[other] = true.into();
+            assert!(offer_request(&both).is_err(), "rig_accepted with {other}");
+        }
     }
 
     #[test]

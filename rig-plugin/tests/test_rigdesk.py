@@ -668,13 +668,13 @@ def test_connect_dials_a_pc_not_ours_only_once_the_operator_approves_and_leaves_
             adhoc.answers = reached  # type: ignore[assignment]
             try:
                 try:
-                    await desks.connect("105 517 719", "hunter2-secret", "a1", "g", "n", "A")
+                    await desks.connect("105 517 719", "hunter2-secret", "a1", "g", "n", "A", relay="public")
                 except ConnectAsk as asked:
                     assert asked.target == "105517719" and "public server" in asked.where and asked.tried == ("dell",), asked
                 else:
                     raise AssertionError("a PC not ours was joined unasked")
                 assert "--id-server" not in dialed.read_text() and os.listdir(Path(state) / "secrets") == [] and desks.held_by("a1", "g") is None
-                desks.connect_asked("desk-1", "105 517 719", "hunter2-secret", "a1", SeatId(GraphName("g"), NodeId("n")), ("p", {"ask": "desk-1"}))
+                desks.connect_asked("desk-1", "105 517 719", "hunter2-secret", "a1", SeatId(GraphName("g"), NodeId("n")), ("p", {"ask": "desk-1"}), "public")
                 try:
                     await desks.connect_approved("desk-1", "a1", "g", "n", "A")
                 except DeskRefused as refused:
@@ -737,7 +737,7 @@ exit 3
                 try:
                     await desks.join(link, "a1", "g", "n", "Builder")
                 except DeskRefused as refused:
-                    assert "stock.login_id" in str(refused) and "b" * 32 not in str(refused), refused
+                    assert "an invite is redeemed only at a tailnet address Rig knows is that device" in str(refused) and "b" * 32 not in str(refused), refused
                 else:
                     raise AssertionError("an invite joined a device no PC in settings is")
                 assert len(dialed.read_text().splitlines()) == 1, "an invite was dialed through an ID server"
@@ -840,7 +840,7 @@ def test_an_invite_for_an_id_no_entry_declares_connects_to_nothing_and_asks_nobo
         async def with_pcs(settings: dict, _peer: str, taken: dict[str, int]) -> None:
             desks, call, dialed, asked = _invite_tools(state, "refused: Offline", settings)
             answer = await _join(desks, call, JoinInput(link="rigdesk://id.123123123/" + "a" * 32 + "#" + "b" * 32))  # type: ignore[arg-type]
-            assert answer["refused"] and "stock.login_id" in answer["said"] and "b" * 32 not in answer["said"], answer
+            assert answer["refused"] and "an invite is redeemed only at a tailnet address Rig knows is that device" in answer["said"] and "b" * 32 not in answer["said"], answer
             assert not dialed.exists() and taken == {"phone": 0, "other": 0}, taken
             assert asked == [] and desks.entries() == () and desks.held_by("a1", "g") is None
         await _two_pcs_up(with_pcs)
@@ -859,7 +859,7 @@ def test_an_invite_goes_only_to_the_entry_declaring_its_id() -> None:
             assert len(lines) == 1 and f"--peer {peer} --login-id 105517719" in lines[0] and "--invite-file" in lines[0], lines
             assert "--id-server" not in lines[0], lines
             assert taken["other"] == 0, taken
-            assert "phone did not show it holds this invite" in answer["said"] and "stock.login_id on phone" in answer["said"], answer
+            assert "phone did not show it holds this invite" in answer["said"] and "too old to show it" in answer["said"], answer
             assert asked == [] and desks.entries() == ()
         await _two_pcs_up(with_pcs)
 
@@ -923,7 +923,7 @@ def test_connecting_to_a_pc_not_ours_still_waits_for_the_operators_accept() -> N
         desks, call, dialed, asked = _invite_tools(state, "refused: Offline", {"pcs": pcs})
         answers, adhoc.answers = adhoc.answers, reached  # type: ignore[assignment]
         try:
-            answer = await _connect(desks, call, ConnectInput(id="105517719", password="hunter2-secret", why="to fix the printer"))  # type: ignore[arg-type]
+            answer = await _connect(desks, call, ConnectInput(id="105517719", password="hunter2-secret", why="to fix the printer", relay="public"))  # type: ignore[arg-type]
         finally:
             adhoc.answers = answers
         desks.connect_dropped(answer["ask"])
@@ -1371,6 +1371,8 @@ class _StockBridge:
     with a good saved password), and mint and claim."""
     def __init__(self, password: str | None) -> None:
         self.password, self.allowed, self.posted, self.login_s = password, False, [], 0.0
+        # The next /offer fails with this status, once: a bridge that took the knock but could not send it.
+        self.offer_fails: int | None = None
 
     async def took(self, request) -> object:
         from aiohttp import web
@@ -1391,6 +1393,9 @@ class _StockBridge:
             return web.json_response({"grant": GRANT, "secret": SECRET})
         if request.path == "/claim":
             return web.json_response({"session": "s", "standing": {"holder": "agent"}})
+        if request.path == "/offer" and self.offer_fails is not None:
+            status, self.offer_fails = self.offer_fails, None
+            return web.json_response({"code": "unreachable", "error": "the knock reached no phone"}, status=status)
         return web.json_response({"shown": True} if request.path == "/offer" else {"ended": True})
 
     def paths(self) -> list[str]:
@@ -1629,8 +1634,8 @@ MOTO_ID = "123456789"
 class _Assistant:
     """rig-assistant as rigdesk asks it: its phone moto saying MOTO_ID, connected while up; each request shown there and each ended, refused while
     the phone is down or refusing."""
-    def __init__(self, up: bool = True, refusing: bool = False) -> None:
-        self.up, self.refusing, self.shown, self.ended = up, refusing, [], []
+    def __init__(self, up: bool = True, refusing: bool = False, no_tap: bool = False) -> None:
+        self.up, self.refusing, self.no_tap, self.shown, self.ended = up, refusing, no_tap, [], []
 
     def offer(self) -> None:
         from core.model import Refused
@@ -1638,7 +1643,7 @@ class _Assistant:
         from rigdesk import prompts
 
         async def phones(_host: object, _asked: None) -> list:
-            return [{"name": "moto", "rustdesk_id": MOTO_ID, "up": self.up}]
+            return [{"name": "moto", "rustdesk_id": MOTO_ID, "up": self.up, "assigned_no_tap": self.no_tap}]
 
         async def shown(_host: object, asked: dict) -> str:
             if not self.up or self.refusing:
@@ -1673,6 +1678,172 @@ def _one_tap_desks(state: str, asks: "_Asks", operator: str = "Arian", **more: o
 
 def _said(ask: str, nonce: str, said: str, phone: str = "moto", reason: str = "") -> dict:
     return {"phone": phone, "ask": ask, "nonce": nonce, "said": said, "reason": reason}
+
+
+def test_an_assigned_agents_desk_join_on_a_phone_whose_person_allows_no_tap_knocks_as_assigned_first_and_falls_back_to_the_notification() -> None:
+    """Q3: a phone's person lets an agent the operator assigned it join with no tap while sharing runs, as its hello says. desk/join(pc) then sends
+    the bridge's knock marked assigned, and no notification; the phone's yes joins the agent. A knock that reaches nothing (sharing off) asks
+    the person by notification instead, whose Accept sends the knock marked accepted, not assigned. With the setting off, as by default, no
+    knock is marked assigned while Rig Assistant reaches the phone."""
+    from rigdesk import JoinInput, _join, prompts
+    seat = SeatId(GraphName("g"), NodeId("n"))
+
+    async def caller_title() -> str:
+        return "Builder"
+    call = SimpleNamespace(contract=SimpleNamespace(place=SimpleNamespace(agent="a1", seat=seat)), graph="g", node="n",
+                           kernel=SimpleNamespace(caller_title=caller_title, activation_id="act-1"), refused=lambda code, words, *_: {"refused": code, "said": words})
+
+    async def round(no_tap: bool, sharing: bool) -> dict:
+        told: list = []
+        with tempfile.TemporaryDirectory() as state:
+            bridge, assistant = _StockBridge("down"), _Assistant(no_tap=no_tap)
+            assistant.offer()
+            desks, runner = await _stock_desks(state, bridge, _Asks(), told, login_id=MOTO_ID)
+            every, prompts.OPEN_EVERY_S = prompts.OPEN_EVERY_S, 0.01
+            try:
+                await desks.assign("phone", "agent:a1")
+                desks._one_taps = await desks.one_taps()
+                assert desks._one_tap_row("phone")["no_tap"] is no_tap, desks._one_tap_row("phone")
+                answer = await _join(desks, call, JoinInput(pc="phone"))  # type: ignore[arg-type]
+                ask = answer["ask"]
+                if no_tap:
+                    await _until(lambda: "/offer" in bridge.paths())
+                    knocked = next(body for path, body in bridge.posted if path == "/offer")
+                    assert knocked.get("assigned") is True and "accepted" not in knocked and assistant.shown == [], (knocked, assistant.shown)
+                    if sharing:
+                        bridge.allowed = True
+                        await desks._event(desks._pcs["phone"], {"type": "offer", "ask": ask, "nonce": knocked["nonce"], "answer": "allow"})
+                    else:
+                        await desks._event(desks._pcs["phone"], {"type": "offer", "ask": ask, "nonce": knocked["nonce"], "answer": "refused: Can't reach phone"})
+                if not (no_tap and sharing):
+                    await _until(lambda: assistant.shown)
+                    shown = assistant.shown[0]
+                    assert await prompts.phone_said(desks.host, _said(ask, shown["nonce"], "ready")) == "taken"  # type: ignore[arg-type]
+                    await _until(lambda: [body for path, body in bridge.posted if path == "/offer" and body.get("accepted")])
+                    bridge.allowed = True
+                    await desks._event(desks._pcs["phone"], {"type": "offer", "ask": ask, "nonce": shown["nonce"], "answer": "allow"})
+                await _until(lambda: told)
+                held = desks.held_on("phone")
+            finally:
+                prompts.OPEN_EVERY_S = every
+                await prompts.end_all(desks)
+                await desks._http.close()
+                await runner.cleanup()
+        offers = [body for path, body in bridge.posted if path == "/offer"]
+        return {"answer": answer, "offers": offers, "shown": assistant.shown, "held": held, "told": told}
+
+    async def run() -> None:
+        sharing = await round(no_tap=True, sharing=True)
+        assert "knocked as assigned to you" in sharing["answer"]["said"], sharing["answer"]
+        assert sharing["shown"] == [] and len(sharing["offers"]) == 1, (sharing["shown"], sharing["offers"])
+        assert sharing["held"] is not None and sharing["held"].via == "assigned", sharing["held"]
+        assert len(sharing["told"]) == 1 and "let you in as assigned to you" in sharing["told"][0][1], sharing["told"]
+
+        off = await round(no_tap=True, sharing=False)
+        assert len(off["shown"]) == 1 and [("assigned" in body, body.get("accepted")) for body in off["offers"]] == [(True, None), (False, True)], off["offers"]
+        assert off["held"] is not None and "allowed you on the device" in off["told"][0][1], off["told"]
+
+        unset = await round(no_tap=False, sharing=True)
+        assert "is asked on the phone" in unset["answer"]["said"], unset["answer"]
+        assert all("assigned" not in body for body in unset["offers"]) and unset["offers"][0]["accepted"] is True, unset["offers"]
+        assert unset["held"] is not None
+
+    asyncio.run(run())
+
+
+def test_an_assigned_knock_the_bridge_could_not_send_falls_back_to_the_notification() -> None:
+    """Q3: the assigned knock goes first, but only the phone's own answer (allow, deny, its person not answering in time) ends the request
+    there; a bridge answering the /offer with an error reached no one, so the person is asked by notification instead."""
+    from rigdesk import JoinInput, _join, prompts
+    seat = SeatId(GraphName("g"), NodeId("n"))
+
+    async def caller_title() -> str:
+        return "Builder"
+    call = SimpleNamespace(contract=SimpleNamespace(place=SimpleNamespace(agent="a1", seat=seat)), graph="g", node="n",
+                           kernel=SimpleNamespace(caller_title=caller_title, activation_id="act-1"), refused=lambda code, words, *_: {"refused": code, "said": words})
+
+    async def run() -> None:
+        told: list = []
+        with tempfile.TemporaryDirectory() as state:
+            bridge, assistant = _StockBridge("down"), _Assistant(no_tap=True)
+            bridge.offer_fails = 503
+            assistant.offer()
+            desks, runner = await _stock_desks(state, bridge, _Asks(), told, login_id=MOTO_ID)
+            every, prompts.OPEN_EVERY_S = prompts.OPEN_EVERY_S, 0.01
+            try:
+                await desks.assign("phone", "agent:a1")
+                desks._one_taps = await desks.one_taps()
+                await _join(desks, call, JoinInput(pc="phone"))  # type: ignore[arg-type]
+                await _until(lambda: assistant.shown)
+                offers = [body for path, body in bridge.posted if path == "/offer"]
+                assert [body.get("assigned") for body in offers] == [True], offers
+                assert len(assistant.shown) == 1, assistant.shown
+            finally:
+                prompts.OPEN_EVERY_S = every
+                await prompts.end_all(desks)
+                await desks._http.close()
+                await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_unassigning_a_phone_ends_the_assigned_agents_request_there_and_a_yes_after_the_grant_went_neither_vouches_nor_joins() -> None:
+    """An assigned agent's desk/join on a phone waits on its person. The operator's unassign ends that request now: its notification goes
+    and the agent is told. A grant gone by any other way leaves no knock vouched assigned and no join on the person's yes."""
+    from rigdesk import JoinInput, _join, prompts
+    from rigdesk.desks import Grants
+    seat = SeatId(GraphName("g"), NodeId("n"))
+
+    async def caller_title() -> str:
+        return "Builder"
+    call = SimpleNamespace(contract=SimpleNamespace(place=SimpleNamespace(agent="a1", seat=seat)), graph="g", node="n",
+                           kernel=SimpleNamespace(caller_title=caller_title, activation_id="act-1"), refused=lambda code, words, *_: {"refused": code, "said": words})
+
+    async def round(unassign: bool) -> dict:
+        told: list = []
+        with tempfile.TemporaryDirectory() as state:
+            bridge, assistant = _StockBridge("down"), _Assistant(no_tap=False)
+            assistant.offer()
+            desks, runner = await _stock_desks(state, bridge, _Asks(), told, login_id=MOTO_ID)
+            every, prompts.OPEN_EVERY_S = prompts.OPEN_EVERY_S, 0.01
+            try:
+                await desks.assign("phone", "agent:a1")
+                desks._one_taps = await desks.one_taps()
+                ask = (await _join(desks, call, JoinInput(pc="phone")))["ask"]  # type: ignore[arg-type]
+                await _until(lambda: assistant.shown)
+                if unassign:
+                    assert await desks.unassign("phone", "agent:a1")
+                    await _until(lambda: told)
+                    await _until(lambda: assistant.ended)
+                else:
+                    await desks._save_grants(Grants(pcs={}, shell=desks._grants.shell))
+                    shown = assistant.shown[0]
+                    assert await prompts.phone_said(desks.host, _said(ask, shown["nonce"], "ready")) == "taken"  # type: ignore[arg-type]
+                    await _until(lambda: "/offer" in bridge.paths())
+                    knocked = next(body for path, body in bridge.posted if path == "/offer")
+                    bridge.allowed = True
+                    await desks._event(desks._pcs["phone"], {"type": "offer", "ask": ask, "nonce": knocked["nonce"], "answer": "allow"})
+                    await _until(lambda: told)
+                held, open_, hung_up = desks.held_on("phone"), dict(desks.prompts), [body for path, body in bridge.posted if path == "/offer/end"]
+            finally:
+                prompts.OPEN_EVERY_S = every
+                await prompts.end_all(desks)
+                await desks._http.close()
+                await runner.cleanup()
+        return {"told": told, "held": held, "open": open_, "ended": assistant.ended, "hung_up": hung_up, "ask": ask, "offers": [body for path, body in bridge.posted if path == "/offer"]}
+
+    async def run() -> None:
+        gone = await round(unassign=True)
+        assert gone["open"] == {} and len(gone["ended"]) == 1 and gone["held"] is None, gone
+        assert len(gone["told"]) == 1 and "the operator unassigned phone from you" in gone["told"][0][1], gone["told"]
+
+        later = await round(unassign=False)
+        assert all("assigned" not in body for body in later["offers"]), later["offers"]
+        assert later["held"] is None, later["held"]
+        assert [body["ask"] for body in later["hung_up"]] == [later["ask"]], later["hung_up"]
+        assert len(later["told"]) == 1 and "unassigned phone from you meanwhile" in later["told"][0][1], later["told"]
+
+    asyncio.run(run())
 
 
 def test_with_no_operator_name_rig_itself_refuses_a_join_to_a_one_tap_phone_naming_the_setting_and_sends_the_phone_nothing() -> None:
@@ -1909,7 +2080,7 @@ def test_a_stock_entry_is_a_phone_in_rig_assistant_by_the_rustdesk_id_both_say_a
             assistant.offer()
             taps = await desks.one_taps()
             assert (taps["moto-g57"].state, taps["moto-g57"].phone) == ("ready", "moto"), taps
-            assert taps["tablet"].state == "no_link_match" and "names no login_id" in taps["tablet"].why, taps
+            assert taps["tablet"].state == "no_link_match" and "names no RustDesk ID" in taps["tablet"].why, taps
             assert taps["front"].state == "no_link_match" and "no phone in Rig Assistant says RustDesk ID 987654321" in taps["front"].why, taps
             assert taps["far"].state == "no_link_match" and "ID server" in taps["far"].why, taps
             assistant.up = False
@@ -1920,7 +2091,7 @@ def test_a_stock_entry_is_a_phone_in_rig_assistant_by_the_rustdesk_id_both_say_a
             assert told == {"moto-g57": "assistant_offline", "tablet": "no_link_match", "front": "no_link_match", "far": "no_link_match"}, reports
             rows = {row["name"]: row["one_tap"] for row in desks.pcs()}
             assert rows["moto-g57"] == {"state": "assistant_offline", "phone": "moto",
-                                        "why": "phone moto says RustDesk ID 123456789 but is not connected to Rig Assistant now"} and rows["rigdesk"] is None, rows
+                                        "why": "phone moto says RustDesk ID 123456789 but is not connected to Rig Assistant now", "no_tap": False} and rows["rigdesk"] is None, rows
 
     asyncio.run(run())
 def test_a_stock_pcs_bridge_gets_rigs_pairing_key_in_its_environment_and_its_arguments_stay_as_they_were() -> None:
@@ -2227,6 +2398,398 @@ def test_an_idle_session_the_pc_cannot_be_told_to_end_stays_and_its_agent_is_not
             finally:
                 await desks._http.close()
 
+    asyncio.run(run())
+
+
+
+# --- desk/connect by ID alone (knocks.py) ---
+
+MOTO_TAILNET = "100.81.214.29"
+
+
+class _Phones:
+    """rig-assistant as rigdesk asks it, with the phones given: each request shown and each ended."""
+    def __init__(self, *phones: dict) -> None:
+        self.phones, self.shown, self.ended = list(phones), [], []
+
+    def offer(self) -> None:
+        from core.provided import PROVIDED, provider
+        from rigdesk import prompts
+
+        async def phones(_host: object, _asked: None) -> list:
+            return list(self.phones)
+
+        async def shown(_host: object, asked: dict) -> str:
+            self.shown.append(asked)
+            return "shown"
+
+        async def ended(_host: object, asked: dict) -> str:
+            self.ended.append(asked["ask"])
+            return "ended"
+        host = SimpleNamespace(plugin_id="rig-assistant")
+        PROVIDED.offer({prompts.JOIN_REQUEST.name: (host, provider(prompts.JOIN_REQUEST, shown)),  # type: ignore[dict-item]
+                        prompts.JOIN_END.name: (host, provider(prompts.JOIN_END, ended)),  # type: ignore[dict-item]
+                        prompts.PHONES.name: (host, provider(prompts.PHONES, phones))})  # type: ignore[dict-item]
+
+
+def _moto(**more: object) -> dict:
+    return {"name": "moto", "rustdesk_id": MOTO_ID, "up": True, "assigned_no_tap": False, "tailnet": MOTO_TAILNET} | more
+
+
+class _Knocked:
+    """A desk/connect by ID alone with each knock-once bridge faked: a loopback server per route that records its /offer, where a route in
+    offline answers each knock "refused: Offline" as a device under another ID does. The test answers the rest as the device would."""
+    def __init__(self, state: str, offline: tuple[str, ...] = (), id_server: bool = True) -> None:
+        from rigdesk.desks import IdServer, RigdeskSettings
+        key = Path(state) / "hbbs.pub"
+        key.write_text("B" * 43 + "=")
+        settings = RigdeskSettings(operator_name="Arian", **({"id_server": IdServer(host="rd.example.com", key_file=str(key))} if id_server else {}))
+        self.asks = _Asks()
+        self.card = _Card(self.asks)
+        self.told: list = []
+        self.offers: list[tuple[str, dict]] = []
+        self.bridges: list[str] = []
+        self.dropped: list[str] = []
+        self.joined: list[tuple[str, str]] = []
+        self.offline = offline
+        self.runners: list = []
+        roster = SimpleNamespace(identity=lambda seat: _now(SimpleNamespace(agent="a1", label="Builder")), closed=lambda seats: _now(set()))
+        host = SimpleNamespace(state_dir=Path(state), docs=_Docs(), settings=lambda _shape: settings, report=lambda *_: None,
+                               forget=lambda *_: None, confirming=self.asks.confirming, confirm_answered=self.asks.confirm_answered, confirm=self.card.confirm,
+                               route_ended=self.card.route_ended, roster=roster, write_secret=_vault_writes())
+        self.desks = desks = Desks(host)  # type: ignore[arg-type]
+        host.live = lambda _kind: desks
+        desks._resync = lambda *_: None  # type: ignore[method-assign]
+
+        async def tell(held: Held, words: str, key: str, timing: str = "steer") -> bool:
+            self.told.append(words)
+            return True
+        desks._tell = tell  # type: ignore[method-assign]
+        desks.knock_bridge = self.bridge  # type: ignore[method-assign]
+        desks.knock_dropped = self.drop  # type: ignore[method-assign]
+        desks.knock_joined = self.join  # type: ignore[method-assign]
+
+    async def bridge(self, name: str, kept: object, target: object, route: object) -> PcLink:
+        from aiohttp import web
+        words = route.words  # type: ignore[attr-defined]
+        self.bridges.append(words)
+
+        async def took(request: web.Request) -> web.Response:
+            body = await request.json()
+            self.offers.append((words, body))
+            if any(each in words for each in self.offline):
+                asyncio.get_running_loop().call_later(0.05, self.answer, body["ask"], "refused: Offline")
+            return web.json_response({"shown": True} if request.path == "/offer" else {"ended": True})
+        app = web.Application()
+        app.router.add_post("/offer", took)
+        app.router.add_post("/offer/end", took)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        self.runners.append(runner)
+        token = Path(self.desks._dir) / "token"
+        token.write_text("rig-bearer")
+        link = self.desks._pcs[name] = PcLink(name, DeskPc(url=f"http://127.0.0.1:{runner.addresses[0][1]}", token_file=str(token)))
+        return link
+
+    async def drop(self, name: str, kept: object) -> None:
+        self.dropped.append(name)
+        self.desks._pcs.pop(name, None)
+
+    async def join(self, name: str, kept: object, target: object, route: object, agent: str, graph: str, node: str, title: str, ask: str) -> tuple[Held, str]:
+        self.joined.append((name, route.words))  # type: ignore[attr-defined]
+        held = self.desks._sessions[name] = Held(name, agent, graph, node, title, "s", now_ms(), "adhoc")
+        return held, route.words  # type: ignore[attr-defined]
+
+    def answer(self, ask: str, answer: str) -> None:
+        from rigdesk import knocks
+        knock = self.desks.knocks.get(ask)
+        if knock is not None and knock.name in self.desks._pcs:
+            knocks.answered(self.desks, self.desks._pcs[knock.name], {"type": "offer", "ask": ask, "nonce": knock.nonce, "answer": answer})
+
+    def vouched(self) -> list:
+        return [next((key for key in ("accepted", "rig_accepted", "assigned") if body.get(key)), "none") for _, body in self.offers]
+
+    async def connect(self, rustdesk_id: str = MOTO_ID, password: str | None = None, relay: str = "private") -> dict:
+        from aiohttp import ClientSession
+        from pydantic import SecretStr
+        from rigdesk import ConnectInput, _connect
+        self.desks._http = ClientSession()
+        given = ConnectInput(id=rustdesk_id, why="to fix the printer", password=None if password is None else SecretStr(password), relay=relay)  # type: ignore[call-arg, arg-type]
+        return await _connect(self.desks, _requester(), given)  # type: ignore[arg-type]
+
+    async def close(self) -> None:
+        from rigdesk import knocks
+        await knocks.end_all(self.desks)
+        if self.desks._http is not None:
+            await self.desks._http.close()
+        for runner in self.runners:
+            await runner.cleanup()
+
+
+def _knocking(body, *phones: dict, offline: tuple[str, ...] = (), id_server: bool = True) -> None:
+    """Runs body(knocked) with rig-assistant saying phones, SECRETS in a scratch directory and Rig's polls quick."""
+    from rigdesk import desks as desks_module, prompts
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as state:
+            _Phones(*phones).offer()
+            secrets_dir, every = desks_module.SECRETS, prompts.OPEN_EVERY_S
+            desks_module.SECRETS, prompts.OPEN_EVERY_S = Path(state) / "secrets", 0.01
+            knocked = _Knocked(state, offline, id_server)
+            try:
+                await body(knocked)
+            finally:
+                desks_module.SECRETS, prompts.OPEN_EVERY_S = secrets_dir, every
+                await knocked.close()
+    asyncio.run(run())
+
+
+def test_a_connect_by_id_alone_to_a_linked_phone_needs_no_approval_and_one_tap_on_the_phone_joins_the_agent() -> None:
+    """Acceptance 1: no password, no ask before dialing. The card offers Accept and Cancel and names the limit of Rig's Accept; the phone shows one
+    notification; the person's Accept sends the knock vouched accepted, to the phone's tailnet address first; the device's allow joins the agent
+    and withdraws the card."""
+    from rigdesk import knocks, prompts
+    async def body(knocked: _Knocked) -> None:
+        phones = _Phones(_moto())
+        phones.offer()
+        answer = await knocked.connect()
+        assert answer["joined"] is False and "nothing needed approval to dial" in answer["said"], answer
+        assert "only while the phone's screen sharing runs" in answer["said"], answer
+        filed = knocked.card.filed[0]
+        assert filed["choices"] is knocks.ACCEPT_CANCEL and "only the person's tap can let the agent in" in filed["reason"].rest, filed
+        await _until(lambda: phones.shown)
+        shown = phones.shown[0]
+        assert shown["phone"] == "moto" and shown["operator"] == "Arian" and knocked.offers == [], "nothing is knocked before the person answers"
+        assert await prompts.phone_said(knocked.desks.host, _said(answer["ask"], "wrong", "ready")) == "not waited for"  # type: ignore[arg-type]
+        assert await prompts.phone_said(knocked.desks.host, _said(answer["ask"], shown["nonce"], "ready")) == "taken"  # type: ignore[arg-type]
+        await _until(lambda: knocked.offers)
+        assert knocked.vouched() == ["accepted"] and "phone moto over the tailnet" in knocked.bridges[0], (knocked.bridges, knocked.offers)
+        knocked.answer(answer["ask"], "allow")
+        await _until(lambda: knocked.joined)
+        await _until(lambda: answer["ask"] not in knocked.desks.knocks)
+        assert knocked.joined[0][0] == f"id-{MOTO_ID}" and knocked.card.withdrawn, knocked.card.withdrawn
+        assert any("you joined" in words and "the person's Accept on phone moto" in words for words in knocked.told), knocked.told
+        assert phones.ended == [answer["ask"]], "the notification is taken off the phone"
+    _knocking(body)
+
+
+def test_the_operators_accept_in_rig_lets_the_agent_into_a_sharing_phone_with_no_tap_and_waits_for_a_tap_while_sharing_is_off() -> None:
+    """Acceptance 2: Rig's Accept knocks vouched accepted in Rig, and the agent joins with no tap while the phone shares; with sharing off the phone
+    refuses it in its own words, the agent is told why, the notification stays up, and the person's tap still joins."""
+    from core.sdk.host import scoped
+    from rigdesk import knocks, prompts
+
+    async def sharing(knocked: _Knocked) -> None:
+        phones = _Phones(_moto())
+        phones.offer()
+        answer = await knocked.connect()
+        await _until(lambda: phones.shown)
+        accepting = scoped("rig-accept", knocks.rig_accepted(knocked.desks, answer["ask"], "a1"))
+        await _until(lambda: knocked.offers)
+        assert knocked.vouched() == ["rig_accepted"], knocked.offers
+        knocked.answer(answer["ask"], "allow")
+        said = await accepting
+        assert "you joined" in said and "the operator's Accept in Rig" in said, said
+        assert knocked.joined and phones.ended == [answer["ask"]], phones.ended
+        assert await knocks.rig_accepted(knocked.desks, "gone", "a1") != said
+    _knocking(sharing)
+
+    async def unshared(knocked: _Knocked) -> None:
+        phones = _Phones(_moto())
+        phones.offer()
+        answer = await knocked.connect()
+        await _until(lambda: phones.shown)
+        accepting = scoped("rig-accept", knocks.rig_accepted(knocked.desks, answer["ask"], "a1"))
+        await _until(lambda: knocked.offers)
+        knocked.answer(answer["ask"], f"refused: {knocks.RIG_ACCEPT_UNSHARED}")
+        said = await accepting
+        assert "screen sharing is off on phone moto" in said and "notification stays up" in said and not knocked.joined, said
+        assert phones.ended == [], "the notification stays up"
+        assert await prompts.phone_said(knocked.desks.host, _said(answer["ask"], phones.shown[0]["nonce"], "ready")) == "taken"  # type: ignore[arg-type]
+        await _until(lambda: len(knocked.offers) == 2)
+        assert knocked.vouched() == ["rig_accepted", "accepted"], knocked.offers
+        knocked.answer(answer["ask"], "allow")
+        await _until(lambda: knocked.joined)
+        await _until(lambda: any("the person's Accept on phone moto" in words for words in knocked.told))
+    _knocking(unshared)
+
+
+def test_cancel_in_rig_withdraws_a_connect_by_id_alone_on_both_sides_and_joins_nobody() -> None:
+    async def body(knocked: _Knocked) -> None:
+        phones = _Phones(_moto())
+        phones.offer()
+        answer = await knocked.connect()
+        await _until(lambda: phones.shown)
+        knocked.asks.open.discard(answer["ask"])
+        await _until(lambda: answer["ask"] not in knocked.desks.knocks)
+        assert not knocked.joined and phones.ended == [answer["ask"]] and knocked.offers == [], (phones.ended, knocked.offers)
+        assert f"id-{MOTO_ID}" not in knocked.desks._adhoc, "the ID is free again"
+    _knocking(body)
+
+
+def test_a_connect_by_id_alone_to_a_stock_pc_knocks_with_nothing_vouched_and_rig_can_only_cancel() -> None:
+    """Acceptance 4's shape: no phone says the ID, so the card offers Cancel alone and says why; the knock carries no vouch, so a stock RustDesk
+    shows its own accept prompt; the person's allow there joins the agent. Rig's Accept is told it cannot answer that prompt."""
+    from rigdesk import knocks, prompts
+
+    async def body(knocked: _Knocked) -> None:
+        _Phones(_moto(rustdesk_id="555666777")).offer()
+        answer = await knocked.connect("111222333")
+        assert "Only the person at the device can let you in" in answer["said"], answer
+        filed = knocked.card.filed[0]
+        assert filed["choices"] is prompts.CANCEL_ONLY and "Rig cannot answer that prompt" in filed["reason"].rest, filed
+        await _until(lambda: knocked.offers)
+        assert knocked.vouched() == ["none"] and knocked.bridges == ["our ID server rd.example.com"], knocked.bridges
+        assert filed["reason"].rest.startswith("Dialed our ID server rd.example.com."), filed
+        assert "takes no word of Rig's" in await knocks.rig_accepted(knocked.desks, answer["ask"], "a1")
+        knocked.answer(answer["ask"], "allow")
+        await _until(lambda: knocked.joined)
+        await _until(lambda: any("the person's Allow at 111222333" in words for words in knocked.told))
+    _knocking(body)
+
+
+def test_a_route_that_is_not_the_device_says_offline_and_the_knock_moves_to_the_next_route() -> None:
+    async def body(knocked: _Knocked) -> None:
+        phones = _Phones(_moto())
+        phones.offer()
+        answer = await knocked.connect()
+        await _until(lambda: phones.shown)
+        shown = phones.shown[0]
+        from rigdesk import prompts
+        assert await prompts.phone_said(knocked.desks.host, _said(answer["ask"], shown["nonce"], "ready")) == "taken"  # type: ignore[arg-type]
+        await _until(lambda: len(knocked.offers) == 2)
+        assert "phone moto" in knocked.bridges[0] and "our ID server rd.example.com" in knocked.bridges[1] and knocked.dropped == [f"id-{MOTO_ID}"], knocked.bridges
+        assert knocked.vouched() == ["accepted", "accepted"]
+        knocked.answer(answer["ask"], "allow")
+        await _until(lambda: knocked.joined)
+        assert "our ID server rd.example.com" in knocked.joined[0][1], knocked.joined
+    _knocking(body, offline=("phone moto",))
+
+
+def test_two_phones_saying_one_rustdesk_id_link_neither_and_a_connect_by_that_id_is_refused_not_guessed() -> None:
+    from rigdesk import prompts
+
+    async def body(knocked: _Knocked) -> None:
+        _Phones(_moto(), _moto(name="tablet", tailnet="100.81.214.30")).offer()
+        answer = await knocked.connect()
+        assert answer["refused"] and "phones moto and tablet all say RustDesk ID" in answer["said"] and "does not guess" in answer["said"], answer
+        assert knocked.bridges == [] and knocked.card.filed == [] and f"id-{MOTO_ID}" not in knocked.desks._adhoc
+    _knocking(body)
+    tap = prompts.one_tap_of(MOTO_ID, [_moto(), _moto(name="tablet")])  # type: ignore[list-item]
+    assert tap.state == "no_link_match" and tap.phone is None and "cannot be told" in tap.why, tap
+    assert prompts.one_tap_of(MOTO_ID, [_moto(), _moto()]).state == "ready", "one phone said twice is one phone"  # type: ignore[list-item]
+
+
+def test_a_stock_entry_links_to_the_phone_at_its_tailnet_address_with_no_rustdesk_id_set() -> None:
+    from rigdesk import prompts
+    from rigdesk.desks import StockRemote
+    phones = [_moto(), _moto(name="tablet", rustdesk_id="555666777", tailnet="100.81.214.30")]
+    assert prompts.entry_id(None, None, [MOTO_TAILNET], phones) == MOTO_ID  # type: ignore[arg-type]
+    assert prompts.entry_id(None, None, ["100.1.1.1"], phones) is None  # type: ignore[arg-type]
+    assert prompts.entry_id("987654321", None, [MOTO_TAILNET], phones) == "987654321", "an ID the entry names wins"  # type: ignore[arg-type]
+    assert prompts.entry_id(None, None, [MOTO_TAILNET], [_moto(), _moto(name="tablet", rustdesk_id="555666777")]) is None, "two IDs at one address: none"  # type: ignore[arg-type]
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as state:
+            _Phones(*phones).offer()
+            desks = _one_tap_desks(state, _Asks(), report=lambda *_: None, forget=lambda *_: None)
+            desks._pcs["moto-g57"] = PcLink("moto-g57", DeskPc(url="http://127.0.0.1:1", token_file="/dev/null", stock=StockRemote(peer=f"{MOTO_TAILNET}:21118")))
+            desks._pcs["elsewhere"] = PcLink("elsewhere", DeskPc(url="http://127.0.0.1:2", token_file="/dev/null", stock=StockRemote(peer="100.99.0.1:21118")))
+            taps = await desks.one_taps()
+            assert (taps["moto-g57"].state, taps["moto-g57"].phone) == ("ready", "moto"), taps
+            assert taps["elsewhere"].state == "no_link_match", taps
+    asyncio.run(run())
+
+
+def test_always_allow_keeps_a_grant_per_agent_and_id_that_joins_with_no_ask_until_the_rigdesk_page_revokes_it() -> None:
+    """Acceptance 3's grant: Always allow on a desk/connect with a password keeps that password for the ID and grants that agent alone; its next
+    desk/connect with no password uses it. The RigDesk page lists the grant, and its revoke takes effect on the agent's next call."""
+    from rigdesk import desks as desks_module
+    from rigdesk.desks import Grants
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as state:
+            secrets_dir = desks_module.SECRETS
+            desks_module.SECRETS = Path(state) / "secrets"
+            try:
+                desks = Desks(SimpleNamespace(state_dir=Path(state), docs=_Docs(), write_secret=_vault_writes(), report=lambda *_: None, forget=lambda *_: None))  # type: ignore[arg-type]
+                assert await desks.granted_password(MOTO_ID, "a1", "g") is None
+                assert await desks.grant_id(MOTO_ID, "agent:a1", "pw-1")
+                assert not await desks.grant_id(MOTO_ID, "agent:a1", "pw-2"), "a grant held already is kept, with the newer password"
+                assert await desks.granted_password("123 456 789", "a1", "g") == "pw-2"
+                assert await desks.granted_password(MOTO_ID, "a2", "g") is None, "the grant is the agent's alone"
+                assert await desks.granted_password("987654321", "a1", "g") is None, "and for that ID alone"
+                assert desks.id_grants() == {MOTO_ID: ("agent:a1",)}
+                assert await desks.ungrant_id(MOTO_ID, "agent:a1") and not await desks.ungrant_id(MOTO_ID, "agent:a1")
+                assert await desks.granted_password(MOTO_ID, "a1", "g") is None, "a revoke counts at the next call, with no restart"
+                assert not (Path(state) / "secrets" / f"idgrant-{MOTO_ID}.password").exists(), "with no grant left, its password is gone"
+                assert Grants.model_validate((await desks.host.docs.get("grants")).body).ids == {}  # type: ignore[union-attr]
+            finally:
+                desks_module.SECRETS = secrets_dir
+    asyncio.run(run())
+
+
+def test_a_bare_id_goes_through_our_id_server_unless_the_agent_asks_for_the_public_one_and_the_card_names_it() -> None:
+    """relay "private" (the default) dials our id_server after the tailnet and never RustDesk's public server; relay "public" dials rs-ny, and the
+    card says so; with no private ID server, a bare ID that no phone or PC of ours answers to is refused, naming relay "public"."""
+    from rigdesk import adhoc
+
+    async def private(knocked: _Knocked) -> None:
+        _Phones(_moto()).offer()
+        await knocked.connect()
+        reason = knocked.card.filed[0]["reason"].rest
+        assert "our ID server rd.example.com" in reason and "rs-ny" not in reason and "phone moto over the tailnet" in reason, reason
+        assert not any("rs-ny" in words for words in knocked.bridges), knocked.bridges
+    _knocking(private)
+
+    async def public(knocked: _Knocked) -> None:
+        _Phones(_moto(rustdesk_id="555666777")).offer()
+        await knocked.connect("111222333", relay="public")
+        await _until(lambda: knocked.offers)
+        assert knocked.bridges == [f"RustDesk's public server {adhoc.PUBLIC_HOST}"], knocked.bridges
+        assert knocked.card.filed[0]["reason"].rest.startswith(f"Dialed RustDesk's public server {adhoc.PUBLIC_HOST}."), knocked.card.filed[0]
+    _knocking(public)
+
+    async def none(knocked: _Knocked) -> None:
+        _Phones(_moto(rustdesk_id="555666777")).offer()
+        answer = await knocked.connect("111222333")
+        assert answer["refused"] and "no private ID server is set" in answer["said"] and 'relay "public"' in answer["said"], answer
+        assert knocked.bridges == [] and knocked.card.filed == [] and "id-111222333" not in knocked.desks._adhoc
+    _knocking(none, id_server=False)
+
+
+def test_a_connect_with_a_password_asks_to_dial_through_our_id_server_by_default() -> None:
+    import stat
+    from rigdesk import adhoc, desks as desks_module
+    from rigdesk.desks import ConnectAsk, IdServer, RigdeskSettings
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as state:
+            fake = Path(state) / "bridge"
+            fake.write_text('#!/bin/sh\necho "refused: Wrong Password"\nexit 3\n')
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            key = Path(state) / "hbbs.pub"
+            key.write_text("C" * 43 + "=")
+            settings = RigdeskSettings(pcs={}, bridge_bin=str(fake), id_server=IdServer(host="rd.example.com", key_file=str(key)))
+            desks = Desks(SimpleNamespace(state_dir=Path(state), settings=lambda _shape: settings, report=lambda *_: None, forget=lambda *_: None, write_secret=_vault_writes()))  # type: ignore[arg-type]
+            secrets_dir, answers = desks_module.SECRETS, adhoc.answers
+            desks_module.SECRETS = Path(state) / "secrets"
+
+            async def reached(_host: str, _port: int = 0) -> bool:
+                return True
+            adhoc.answers = reached  # type: ignore[assignment]
+            try:
+                for relay, words in (("private", "our ID server rd.example.com"), ("public", f"RustDesk's public server {adhoc.PUBLIC_HOST}")):
+                    try:
+                        await desks.connect("105517719", "hunter2-secret", "a1", "g", "n", "A", relay=relay)  # type: ignore[arg-type]
+                    except ConnectAsk as asked:
+                        assert asked.where == words, (relay, asked.where)
+                    else:
+                        raise AssertionError("a PC not ours was joined unasked")
+            finally:
+                desks_module.SECRETS, adhoc.answers = secrets_dir, answers
     asyncio.run(run())
 
 
