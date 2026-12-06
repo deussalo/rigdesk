@@ -168,13 +168,20 @@ object Link {
     }
 
     /** The phone's own address on the tailnet, an IPv4 in Tailscale's 100.64.0.0/10, or empty: Rig dials a desk/connect by this phone's ID there.
-     *  Empty when Tailscale is off, or when two such addresses leave which one is ours unknown. */
+     *  A mobile carrier's CGNAT address can sit in the same range on the cellular interface, so the address on Tailscale's VPN network
+     *  wins; with no VPN network, an address in the range on a single interface. Empty when Tailscale is off, or when two such
+     *  addresses leave which one is ours unknown. */
     private fun tailnetAddress(): String = try {
-        val found = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter { it.isUp }
-            .flatMap { it.inetAddresses.toList() }.filterIsInstance<java.net.Inet4Address>()
-            .filter { val octets = it.address; (octets[0].toInt() and 0xff) == 100 && (octets[1].toInt() and 0xc0) == 64 }
-            .map { it.hostAddress ?: "" }.filter { it.isNotEmpty() }.toSet()
-        found.singleOrNull() ?: ""
+        fun inRange(a: java.net.InetAddress) = a is java.net.Inet4Address && a.address.let { (it[0].toInt() and 0xff) == 100 && (it[1].toInt() and 0xc0) == 64 }
+        val connectivity = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        @Suppress("DEPRECATION")
+        val vpn = connectivity.allNetworks.filter { connectivity.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true }
+            .flatMap { connectivity.getLinkProperties(it)?.linkAddresses.orEmpty().map { link -> link.address } }
+            .filter(::inRange).mapNotNull { it.hostAddress }.toSet()
+        vpn.singleOrNull() ?: if (vpn.isNotEmpty()) "" else {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter { it.isUp }
+                .flatMap { it.inetAddresses.toList() }.filter(::inRange).mapNotNull { it.hostAddress }.toSet().singleOrNull() ?: ""
+        }
     } catch (e: Throwable) {
         Log.w(TAG, "tailnet address", e)
         ""
