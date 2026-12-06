@@ -2897,6 +2897,18 @@ def test_an_accept_whose_login_is_refused_ends_the_connect_request_and_one_whose
     asyncio.run(run())
 
 
+def test_a_knock_or_invite_bridge_with_no_password_is_linked_with_no_password_file_and_a_password_one_keeps_its_file() -> None:
+    from rigdesk import adhoc
+    target = adhoc.target_of("1905242900")
+    assert not isinstance(target, str)
+    knock = Desks._adhoc_stock(adhoc.Route(("--peer", "dell.tailfae3b0.ts.net", "--login-id", target.id), "dell over the tailnet", "dell"), target, None)
+    assert knock.peer == "dell.tailfae3b0.ts.net" and knock.password_file is None, knock
+    by_id = Desks._adhoc_stock(adhoc.Route(("--id", target.id, "--id-server", "rs.example", "--key-file", "/k"), "our ID server"), target, None)
+    assert by_id.id == target.id and by_id.password_file is None, by_id
+    kept = Desks._adhoc_stock(adhoc.Route(("--peer", "100.81.214.29:21118", "--login-id", target.id), "phone"), target, "/p")
+    assert kept.password_file == "/p", kept
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
