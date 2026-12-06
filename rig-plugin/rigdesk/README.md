@@ -43,8 +43,10 @@ your choosing for the local API in another (`POST /x/rigdesk/token` keeps one), 
 
 A phone running RigDesk with Rig Assistant set up is asked `desk/request` in one tap (see `desk/request`), and linking
 needs no setting. The phone's Rig Assistant hello says the RustDesk ID its RigDesk shows and its own tailnet address. The
-entry whose `stock.peer` is that address is that phone. An entry may still name `"login_id"` or `"id"` outright, and
-that ID wins. Two phones saying one ID link neither: Rig does not guess. Each stock PC's row on the RigDesk page, `desk/pcs` and
+entry whose `stock.peer` is that address is that phone. Where no phone says the entry's address, the phone Rig Assistant
+names as the entry is (`moto-g57` in both) is that phone: a phone on mobile data can hold a carrier address in
+100.64.0.0/10 beside its tailnet one, and its hello then names no address, or the carrier's. An entry may still name `"login_id"` or `"id"`
+outright, and that ID wins. Two phones saying one ID link neither: Rig does not guess. Each stock PC's row on the RigDesk page, `desk/pcs` and
 the `rigdesk.pc_one_tap` state say whether it is linked: `ready`, `assistant_offline` (the phone's Rig Assistant is not
 connected, so RigDesk on the phone is asked instead, seen only while its screen sharing is on) or `no_link_match`.
 

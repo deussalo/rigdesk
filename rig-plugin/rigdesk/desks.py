@@ -1323,14 +1323,16 @@ class Desks:
 
     @staticmethod
     async def _entry_ids(stocks: dict[str, StockRemote], phones: list[prompts.LinkedPhone] | str) -> dict[str, str | None]:
-        """Each stock entry's RustDesk ID, as its id or login_id names it, or as the phone at its tailnet address says (prompts.entry_id)."""
+        """Each stock entry's RustDesk ID, as its id or login_id names it, or as the phone at its tailnet address, else the phone of its name, says
+        (prompts.entry_id)."""
         async def addresses(stock: StockRemote) -> list[str]:
             if stock.login_id is not None or stock.peer is None or isinstance(phones, str):
                 return []
             host, _ = adhoc.host_port(stock.peer)
             return [host] if adhoc.ipv4(host) is not None else await adhoc.lookup(host)
         found = await asyncio.gather(*(addresses(stock) for stock in stocks.values()))
-        return {name: prompts.entry_id(stock.login_id, stock.id, at, phones) for (name, stock), at in zip(stocks.items(), found, strict=True)}
+        return {name: prompts.entry_id(stock.login_id, stock.id, at, phones, name if stock.peer is not None else None)
+                for (name, stock), at in zip(stocks.items(), found, strict=True)}
 
     async def devices_of(self, rustdesk_id: str, stocks: dict[str, StockRemote]) -> tuple[list[str], list[prompts.LinkedPhone] | str]:
         """The settings entries among stocks that are the device with this RustDesk ID, by prompts.entry_id, with the phones read for it."""
