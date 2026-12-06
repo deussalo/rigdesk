@@ -2409,9 +2409,15 @@ class Desks:
         kept.watch = TASKS.spawn(f"rigdesk-adhoc-{name}", self._adhoc_watch(name, kept.process))
         return await self._adhoc_claim(name, link, target, agent, graph, node, title, kept.words)
 
+    @staticmethod
+    def _adhoc_stock(route: adhoc.Route, target: adhoc.Target, password_file: str | None) -> StockRemote:
+        """The ad-hoc bridge's stock entry: Shape refuses an explicit None, so a knock or an invite, which has no password, names no password_file."""
+        stock = StockRemote(peer=route.argv[1]) if route.argv[0] == "--peer" else StockRemote(id=target.id)
+        return stock if password_file is None else stock.model_copy(update={"password_file": password_file})
+
     def _adhoc_link(self, name: str, route: adhoc.Route, target: adhoc.Target, port: int, token_file: Path, password_file: str | None) -> PcLink:
         """An ad-hoc bridge's agent API as one of Rig's PC links, watched as any PC's is, so its events (the knock's answer among them) reach Rig."""
-        stock = StockRemote(peer=route.argv[1], password_file=password_file) if route.argv[0] == "--peer" else StockRemote(id=target.id, password_file=password_file)
+        stock = self._adhoc_stock(route, target, password_file)
         link = self._pcs[name] = PcLink(name, DeskPc(url=f"http://127.0.0.1:{port}", token_file=str(token_file), stock=stock, mcp=False))
         link.task = TASKS.spawn(f"rigdesk-{name}", self._held(link))
         self._linked(link)
