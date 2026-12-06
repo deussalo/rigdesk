@@ -2720,6 +2720,52 @@ def test_a_stock_entry_links_to_the_phone_at_its_tailnet_address_with_no_rustdes
     asyncio.run(run())
 
 
+def test_a_phone_whose_hello_names_no_tailnet_address_links_by_its_name_and_its_desk_request_is_one_notification_before_any_knock() -> None:
+    """moto-g57, 2026-12-06: the entry names no RustDesk ID and the phone's Rig Assistant hello named none of its tailnet address, so no link was
+    derived (no_link_match) and desk/request went to the bridge's knock alone, which the person saw only inside RigDesk, and which lapsed while
+    RigDesk's listener was down. The phone Rig Assistant names as the entry is that phone: the request is its one notification, nothing reaches
+    the bridge before the person's Accept, and the knock after it, marked accepted, joins the agent."""
+    from rigdesk import RequestInput, _request, prompts
+    named = [_moto(name="phone", tailnet=""), _moto(name="tablet", rustdesk_id="555666777", tailnet="")]
+    assert prompts.entry_id(None, None, [], named, "phone") == MOTO_ID  # type: ignore[arg-type]
+    assert prompts.entry_id(None, None, [], named, None) is None, "an entry reached through the ID server links by no name"  # type: ignore[arg-type]
+    assert prompts.entry_id(None, None, ["100.81.214.30"], [*named, _moto(name="front", rustdesk_id="987654321", tailnet="100.81.214.30")],  # type: ignore[arg-type]
+                            "phone") == "987654321", "the phone at the entry's address wins over its name"
+    assert prompts.entry_id(None, None, [], [*named, _moto(name="phone", rustdesk_id="555000111", tailnet="")], "phone") is None, "two IDs under one name: none"  # type: ignore[arg-type]
+
+    async def run() -> None:
+        told: list = []
+        with tempfile.TemporaryDirectory() as state:
+            asks, bridge = _Asks(), _StockBridge("down")
+            card = _Card(asks)
+            phones = _Phones(*named)
+            phones.offer()
+            desks, runner = await _stock_desks(state, bridge, asks, told)
+            desks.host.confirm, desks.host.route_ended = card.confirm, card.route_ended  # type: ignore[attr-defined]
+            every, prompts.OPEN_EVERY_S = prompts.OPEN_EVERY_S, 0.01
+            try:
+                tap = await desks.one_tap("phone")
+                assert tap is not None and (tap.state, tap.phone) == ("ready", "phone"), tap
+                answer = await _request(desks, _requester(), RequestInput(pc="phone", why="to fix the printer", kind="join"))  # type: ignore[arg-type]
+                await _until(lambda: phones.shown)
+                shown = phones.shown[0]
+                assert (shown["phone"], shown["agent_title"], shown["operator"]) == ("phone", "Builder", "Arian"), shown
+                assert "/offer" not in bridge.paths() and "/login" not in bridge.paths(), bridge.posted
+                assert await prompts.phone_said(desks.host, _said(answer["ask"], shown["nonce"], "ready", phone="phone")) == "taken"  # type: ignore[arg-type]
+                await _until(lambda: "/offer" in bridge.paths())
+                assert next(body for path, body in bridge.posted if path == "/offer")["accepted"] is True
+                bridge.allowed = True
+                await desks._event(desks._pcs["phone"], {"type": "offer", "ask": answer["ask"], "nonce": shown["nonce"], "answer": "allow"})
+                await _until(lambda: desks.held_on("phone") is not None)
+                await _until(lambda: phones.ended == [answer["ask"]])
+            finally:
+                prompts.OPEN_EVERY_S = every
+                await prompts.end_all(desks)
+                await desks._http.close()
+                await runner.cleanup()
+    asyncio.run(run())
+
+
 def test_always_allow_keeps_a_grant_per_agent_and_id_that_joins_with_no_ask_until_the_rigdesk_page_revokes_it() -> None:
     """Acceptance 3's grant: Always allow on a desk/connect with a password keeps that password for the ID and grants that agent alone; its next
     desk/connect with no password uses it. The RigDesk page lists the grant, and its revoke takes effect on the agent's next call."""

@@ -12,7 +12,8 @@ joins the agent over the connection they allowed; their Dismiss, or a prompt tha
 
 One tap: a phone Rig Assistant links to is asked through that link instead, as one notification that shows with RigDesk's screen sharing
 off. The link is derived and needs no settings: the phone's hello to Rig Assistant names the RustDesk ID its RigDesk shows and its own tailnet
-address, and the stock entry whose peer is that address, or whose id is that ID, is that phone (a login_id on the entry names the ID outright).
+address, and the stock entry whose peer is that address, or whose id is that ID, is that phone (a login_id on the entry names the ID outright);
+where no phone says the entry's address, the phone of the entry's own name is.
 A desk/connect by ID alone links by the ID itself (knocks.py). Its Accept starts sharing and the phone says ready, with the ask and nonce; only then is the bridge sent the
 offer, marked accepted, so its knock names the ask under Rig's signature and the phone lets it in on that Accept with no second Allow. With
 the phone's link down the bridge's knock asks instead, and the agent and Rig's log are told why.
@@ -110,15 +111,20 @@ class OneTap:
     no_tap: bool = False
 
 
-def entry_id(login_id: str | None, stock_id: str | None, peer_addresses: list[str], phones: list[LinkedPhone] | str) -> str | None:
+def entry_id(login_id: str | None, stock_id: str | None, peer_addresses: list[str], phones: list[LinkedPhone] | str, name: str | None = None) -> str | None:
     """The RustDesk ID a stock entry is, with no setting needed: the ID its login_id or id names; else the ID the phone at the entry's tailnet
-    address says in its hello, where exactly one phone says that address. None when nothing says it."""
+    address says in its hello, where exactly one phone says that address; else, where no phone says that address, the ID the phone named as
+    the entry is says (name, given for a tailnet entry). A phone's own report of its tailnet address can be empty or another one: a carrier's
+    NAT shares 100.64.0.0/10 with the tailnet, so the hello names no address of two. None when nothing says it."""
     if login_id is not None or stock_id is not None:
         return login_id or stock_id
-    if isinstance(phones, str) or not peer_addresses:
+    if isinstance(phones, str):
         return None
     ids = {phone["rustdesk_id"] for phone in phones if phone.get("tailnet") and phone.get("tailnet") in peer_addresses and phone["rustdesk_id"]}
-    return next(iter(ids)) if len(ids) == 1 else None
+    if ids:
+        return next(iter(ids)) if len(ids) == 1 else None
+    named = {phone["rustdesk_id"] for phone in phones if name is not None and phone["name"] == name and phone["rustdesk_id"]}
+    return next(iter(named)) if len(named) == 1 else None
 
 
 def saying(rustdesk_id: str, phones: list[LinkedPhone]) -> list[LinkedPhone]:
@@ -139,7 +145,8 @@ def one_tap_of(rustdesk_id: str | None, phones: list[LinkedPhone] | str) -> OneT
     if isinstance(phones, str):
         return OneTap("no_link_match", None, f"Rig Assistant's phones could not be read: {phones}")
     if rustdesk_id is None:
-        return OneTap("no_link_match", None, "no phone in Rig Assistant says it is at this entry's tailnet address, and the entry names no RustDesk ID (id or login_id)")
+        return OneTap("no_link_match", None, "no phone in Rig Assistant says it is at this entry's tailnet address or has this entry's name, and the entry names no "
+                      "RustDesk ID (id or login_id)")
     login_id = rustdesk_id
     said = sorted(saying(login_id, phones), key=lambda phone: not phone["up"])
     if (twice := ambiguous(login_id, said)) is not None:
