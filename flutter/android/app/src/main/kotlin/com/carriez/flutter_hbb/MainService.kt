@@ -92,6 +92,20 @@ class MainService : Service() {
 
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
+    fun rustSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, hold: Boolean) {
+        val service = InputService.ctx ?: return
+        if (!powerManager.isInteractive || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val screen = SCREEN_INFO
+        if (x1 !in 0 until screen.width || x2 !in 0 until screen.width ||
+            y1 !in 0 until screen.height || y2 !in 0 until screen.height ||
+            durationMs !in 1..5000) return
+        InputService.lastInjectedMs = android.os.SystemClock.uptimeMillis()
+        val scale = screen.scale
+        service.timedSwipe(x1 * scale, y1 * scale, x2 * scale, y2 * scale, durationMs.toLong(), hold)
+    }
+
+    @Keep
+    @RequiresApi(Build.VERSION_CODES.N)
     fun rustKeyEventInput(input: ByteArray) {
         InputService.ctx?.onKeyEvent(input)
     }
@@ -99,6 +113,7 @@ class MainService : Service() {
     @Keep
     fun rustGetByName(name: String): String {
         return when (name) {
+            "timed_swipe" -> (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O).toString()
             "screen_size" -> {
                 JSONObject().apply {
                     put("width",SCREEN_INFO.width)

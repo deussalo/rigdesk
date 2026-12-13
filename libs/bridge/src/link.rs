@@ -60,6 +60,7 @@ pub struct Peer {
     pub hostname: String,
     pub platform: String,
     pub version: String,
+    pub timed_swipe: bool,
     pub displays: Vec<DisplayInfo>,
     pub current: usize,
 }
@@ -580,6 +581,7 @@ impl Link {
                         hostname: pi.hostname.clone(),
                         platform: pi.platform.clone(),
                         version: pi.version.clone(),
+                        timed_swipe: pi.features.as_ref().map_or(false, |f| f.timed_swipe),
                         displays: pi.displays.clone(),
                         current: pi.current_display.max(0) as usize,
                     });

@@ -82,6 +82,39 @@ fn scrolled(dx: i32, dy: i32, rate: &str) -> String {
     format!("scrolled {} ({rate})", moves.join(" and "))
 }
 
+fn phone_gesture(peer: &Peer, tool: &str, args: &Value) -> Result<Vec<base::message_proto::Message>, String> {
+    use base::message_proto::{Message, PointerDeviceEvent, TimedSwipe};
+    if peer.platform != "Android" {
+        return Err(format!("{tool} requires an Android phone"));
+    }
+    let (_, _, _, width, height) = display(peer, args)?;
+    let coord = |key: &str, limit: i32| {
+        args.get(key).and_then(Value::as_i64).filter(|v| (0..i64::from(limit)).contains(v))
+            .map(|v| v as i32).ok_or_else(|| format!("{key} must be a pixel within the screenshot"))
+    };
+    if tool == "long_press" {
+        return Ok(keys::click(coord("x", width)?, coord("y", height)?, "right", false));
+    }
+    if !peer.timed_swipe {
+        return Err("Timed swipes need Android 8 or newer and a current RigDesk APK. Update the phone and reconnect.".into());
+    }
+    let duration = args.get("duration_ms").and_then(Value::as_u64).filter(|v| (1..=5000).contains(v))
+        .ok_or("duration_ms must be an integer from 1 to 5000")?;
+    let hold = match args.get("hold") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("hold must be true or false")?,
+    };
+    let mut event = PointerDeviceEvent::new();
+    event.set_timed_swipe(TimedSwipe {
+        x1: coord("x1", width)?, y1: coord("y1", height)?,
+        x2: coord("x2", width)?, y2: coord("y2", height)?,
+        duration_ms: duration as i32, hold, ..Default::default()
+    });
+    let mut msg = Message::new();
+    msg.set_pointer_device_event(event);
+    Ok(vec![msg])
+}
+
 impl Desk for RemoteDesk {
     fn tools(&self) -> Vec<ToolSpec> {
         let obj = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
@@ -95,6 +128,11 @@ impl Desk for RemoteDesk {
             ToolSpec { name: "click", read_only: false,
                 description: "Click at x,y (screenshot pixels). button is left (default) or right; double true for a double-click.",
                 input_schema: obj(json!({"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string"}, "double": {"type": "boolean"}, "display": disp}), &["x", "y"]) },
+            ToolSpec { name: "long_press", read_only: false, description: "Android: hold at x,y then release to open a menu. To move an icon use swipe with hold=true.",
+                input_schema: obj(json!({"x": {"type": "integer"}, "y": {"type": "integer"}}), &["x", "y"]) },
+            ToolSpec { name: "swipe", read_only: false, description: "Android: swipe in screenshot pixels over duration_ms (1–5000). Set hold=true to long press before moving, for example to drag an icon.",
+                input_schema: obj(json!({"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                    "duration_ms": {"type": "integer", "minimum": 1, "maximum": 5000}, "hold": {"type": "boolean"}}), &["x1", "y1", "x2", "y2", "duration_ms"]) },
             ToolSpec { name: "drag", read_only: false, description: "Press at x1,y1, move to x2,y2 and release (screenshot pixels).",
                 input_schema: obj(json!({"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}, "button": {"type": "string"}, "display": disp}), &["x1", "y1", "x2", "y2"]) },
             ToolSpec { name: "scroll", read_only: false, description: "Scroll by whole notches at the pointer: positive dy up, positive dx right. On Windows 1 notch is usually 3 lines; the result says.",
@@ -159,6 +197,10 @@ impl RemoteDesk {
                 let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
                 send(keys::click(dx, dy, btn, double))?;
                 ok(format!("clicked {x},{y}"))
+            }
+            "long_press" | "swipe" => {
+                send(phone_gesture(&peer, tool, args)?)?;
+                ok(format!("{tool} queued for Android"))
             }
             "drag" => {
                 let from = at(&peer, args, int(args, "x1")?, int(args, "y1")?)?;
@@ -234,7 +276,44 @@ fn opaque(png: Vec<u8>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{opaque, scrolled};
+    use super::{opaque, phone_gesture, scrolled, Peer};
+    use hbb_common::serde_json::json;
+
+    fn phone() -> Peer {
+        Peer { platform: "Android".into(), timed_swipe: true,
+            displays: vec![base::message_proto::DisplayInfo { width: 540, height: 1200, ..Default::default() }],
+            ..Default::default() }
+    }
+
+    #[test]
+    fn android_long_press_releases_the_right_button_at_the_target() {
+        let events = phone_gesture(&phone(), "long_press", &json!({"x": 375, "y": 600})).unwrap();
+        let release = events.last().unwrap().mouse_event();
+        assert_eq!((release.mask, release.x, release.y), (18, 375, 600));
+    }
+
+    #[test]
+    fn swipe_carries_the_duration_and_optional_pickup_in_one_event() {
+        let mut args = json!({"x1":375,"y1":600,"x2":271,"y2":601,"duration_ms":350});
+        for hold in [false, true] {
+            if hold { args["hold"] = json!(true); }
+            let events = phone_gesture(&phone(), "swipe", &args).unwrap();
+            assert_eq!(events.len(), 1);
+            let s = events[0].pointer_device_event().timed_swipe();
+            assert_eq!((s.x1, s.y1, s.x2, s.y2, s.duration_ms, s.hold), (375,600,271,601,350,hold));
+        }
+    }
+
+    #[test]
+    fn unsupported_or_invalid_swipes_send_nothing() {
+        let args = json!({"x1":1,"y1":2,"x2":3,"y2":4,"duration_ms":300});
+        assert!(phone_gesture(&Peer { timed_swipe: false, ..phone() }, "swipe", &args).is_err());
+        for (key, value) in [("duration_ms", 0), ("duration_ms", 5001), ("x2", 540), ("y1", -1)] {
+            let mut bad = args.clone();
+            bad[key] = json!(value);
+            assert!(phone_gesture(&phone(), "swipe", &bad).is_err());
+        }
+    }
 
     fn encoded(color: png::ColorType, pixels: &[u8], width: u32) -> Vec<u8> {
         let mut out = Vec::new();

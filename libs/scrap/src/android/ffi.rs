@@ -322,6 +322,21 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
     }
 }
 
+pub fn call_main_service_swipe(
+    x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: i32, hold: bool,
+) -> JniResult<()> {
+    let jvm = JVM.read().unwrap();
+    let ctx = MAIN_SERVICE_CTX.read().unwrap();
+    let mut env = jvm.as_ref().ok_or(JniError::ThrowFailed(-1))?.attach_current_thread_as_daemon()?;
+    env.call_method(
+        ctx.as_ref().ok_or(JniError::ThrowFailed(-1))?,
+        "rustSwipe", "(IIIIIZ)V",
+        &[JValue::Int(x1), JValue::Int(y1), JValue::Int(x2), JValue::Int(y2),
+          JValue::Int(duration_ms), JValue::Bool(hold.into())],
+    )?;
+    Ok(())
+}
+
 pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
         JVM.read().unwrap().as_ref(),

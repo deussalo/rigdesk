@@ -2116,6 +2116,8 @@ impl Connection {
         pi.username = username;
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
+            #[cfg(target_os = "android")]
+            timed_swipe: matches!(scrap::android::call_main_service_get_by_name("timed_swipe"), Ok(v) if v == "true"),
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
@@ -3292,6 +3294,12 @@ impl Connection {
                     }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     if let Err(e) = match pde.union {
+                        #[cfg(target_os = "android")]
+                        Some(pointer_device_event::Union::TimedSwipe(s)) if self.peer_keyboard_enabled() => {
+                            scrap::android::call_main_service_swipe(
+                                s.x1, s.y1, s.x2, s.y2, s.duration_ms, s.hold,
+                            )
+                        }
                         Some(pointer_device_event::Union::TouchEvent(touch)) => match touch.union {
                             Some(touch_event::Union::PanStart(pan_start)) => {
                                 call_main_service_pointer_input(
