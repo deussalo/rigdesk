@@ -163,6 +163,28 @@ jobs:
         run: |
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
           ./flutter/ndk_arm64.sh
+      - name: Use Google's Maven Central mirror for Gradle on shared runners
+        run: |
+          set -e
+          init="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init"
+          cat > "$init/rigdesk-central.gradle" <<'GRADLE'
+          def mirrorCentral = { repos ->
+              repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).all { repo ->
+                  if (repo.url.host == "repo.maven.apache.org") {
+                      repo.url = "https://maven-central.storage-download.googleapis.com/maven2/"
+                  }
+              }
+          }
+          beforeSettings { settings ->
+              mirrorCentral(settings.pluginManagement.repositories)
+              mirrorCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          beforeProject { project ->
+              mirrorCentral(project.buildscript.repositories)
+              mirrorCentral(project.repositories)
+          }
+          GRADLE
       - name: Build the APK
         id: build
         env:
